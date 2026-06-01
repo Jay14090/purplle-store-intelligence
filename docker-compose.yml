@@ -9,7 +9,7 @@ services:
     volumes:
       - ./data:/app/data
       - ./configs:/app/configs
-      - ./shared:/app/shared        # NEW: shared modules accessible to API
+      - ./shared:/app/shared
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
@@ -29,7 +29,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./configs:/app/configs
-      - ./shared:/app/shared        # NEW: shared modules accessible to pipeline
+      - ./shared:/app/shared
+      - ./tests:/app/tests
     environment:
       - PYTHONUNBUFFERED=1
       - PYTHONPATH=/app
