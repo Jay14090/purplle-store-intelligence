@@ -18,3 +18,16 @@ services:
       timeout: 5s
       start_period: 10s
       retries: 3
+
+  pipeline:
+    build:
+      context: ./pipeline
+      dockerfile: Dockerfile
+    container_name: purplle-pipeline
+    volumes:
+      - ./data:/app/data
+      - ./configs:/app/configs
+    environment:
+      - PYTHONUNBUFFERED=1
+    # Pipeline runs once and exits — don't auto-restart
+    restart: "no"
