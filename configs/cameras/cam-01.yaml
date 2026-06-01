@@ -1,78 +1,91 @@
-# CAM 1 — Mounted above entrance, facing TOP wall of store (skincare brands).
-# Brands visible: FARMSTAY, THE FACE SHOP, GOOD VIBES, derma co, Minimalist, Aqualogica.
-# Purpose: zone tracking, dwell measurement, browse behavior (skincare wall).
+# CAM 1 — Mounted above entrance, facing IN. Skincare brands wall.
+# This camera sees the doorway head-on at the bottom of frame, making it
+# the BEST camera for entry counting (people entering appear at bottom and
+# move up into the store).
 
 schema_version: "1.0"
-config_version: "cam-01-v2"
+config_version: "cam-01-v3"
 
 camera_id: "cam-01"
 store_id: "brigade-bangalore"
-description: "Skincare wall view from above entrance"
-purpose: "zone_tracking_skincare"
-coordinate_system: "image_pixels"
+camera_role: "entrance_and_skincare_view"
+description: "Above-door camera, looks IN, sees skincare wall + entrance threshold"
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 1920
+  image_height: 1080
 
 video:
   path: "/app/data/videos/extracted/CCTV Footage/CAM 1.mp4"
   source_fps: 30
   process_every_n_frames: 3
-  resolution:
-    width: 1920
-    height: 1080
 
 frame_quality:
   min_brightness: 20
   max_brightness: 240
   blur_threshold: 50.0
 
-# CAM 1 does NOT see the entrance — no entry counting from this camera.
-entry_line:
-  line_id: "noop-cam01"
-  points:
-    - [0, 0]
-    - [10, 0]
-  in_direction: "none"
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
 
-# Zones in IMAGE PIXEL coordinates (1920x1080 frame).
-# Polygons cover the FLOOR area where customers stand to browse each section.
-zones:
-  - zone_id: "skincare-left"  # Farmstay + The Face Shop area
-    type: "brand"
-    polygon:
-      - [50, 700]
-      - [650, 700]
-      - [650, 1080]
-      - [50, 1080]
+  entry_counting:
+    enabled: true
+    line_id: "entry-main-doorway"
+    # Horizontal-ish line near the bottom of the frame where the doorway is.
+    # People walking INTO the store cross this line going UP (negative_y).
+    points:
+      - [200, 980]
+      - [1500, 980]
+    direction: "negative_y"
 
-  - zone_id: "skincare-mid"   # Good Vibes + derma co
-    type: "brand"
-    polygon:
-      - [650, 700]
-      - [1200, 700]
-      - [1200, 1080]
-      - [650, 1080]
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "skincare-left"
+        type: "brand"
+        polygon:
+          - [50, 700]
+          - [650, 700]
+          - [650, 980]
+          - [50, 980]
 
-  - zone_id: "skincare-right" # Minimalist + Aqualogica
-    type: "brand"
-    polygon:
-      - [1200, 600]
-      - [1700, 600]
-      - [1700, 1080]
-      - [1200, 1080]
+      - zone_id: "skincare-mid"
+        type: "brand"
+        polygon:
+          - [650, 700]
+          - [1200, 700]
+          - [1200, 980]
+          - [650, 980]
 
-  - zone_id: "makeup-vanity"  # Right-side vanity table where customers test
-    type: "browse"
-    polygon:
-      - [1500, 300]
-      - [1920, 300]
-      - [1920, 900]
-      - [1500, 900]
+      - zone_id: "skincare-right"
+        type: "brand"
+        polygon:
+          - [1200, 600]
+          - [1700, 600]
+          - [1700, 980]
+          - [1200, 980]
 
-  - zone_id: "center-island"  # SUMMER central display
-    type: "browse"
-    polygon:
-      - [600, 850]
-      - [1100, 850]
-      - [1100, 1080]
-      - [600, 1080]
+      - zone_id: "makeup-vanity"
+        type: "browse"
+        polygon:
+          - [1500, 300]
+          - [1920, 300]
+          - [1920, 900]
+          - [1500, 900]
+
+      - zone_id: "center-island"
+        type: "browse"
+        polygon:
+          - [600, 850]
+          - [1100, 850]
+          - [1100, 980]
+          - [600, 980]
+
+  transaction_correlation:
+    enabled: false
 
 privacy_masks: []

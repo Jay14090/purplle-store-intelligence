@@ -1,61 +1,67 @@
-# CAM 5 — Mounted above billing counter, looking down.
-# Counter with laptops visible on left half. Customer-side is the front area.
-# Back-of-store/storage area visible upper-right (excluded from counting).
-# Purpose: transaction correlation — customers at counter ≈ purchases.
+# CAM 5 — Mounted above billing counter. Sees cashier + customer at checkout.
+# Used to correlate "person at customer-side of counter" with sales CSV entries.
 
 schema_version: "1.0"
-config_version: "cam-05-v2"
+config_version: "cam-05-v3"
 
 camera_id: "cam-05"
 store_id: "brigade-bangalore"
-description: "Billing counter view from above"
-purpose: "transaction_correlation"
-coordinate_system: "image_pixels"
+camera_role: "billing_counter_view"
+description: "Top-down view of billing counter for transaction correlation"
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 1920
+  image_height: 1080
 
 video:
   path: "/app/data/videos/extracted/CCTV Footage/CAM 5.mp4"
   source_fps: 25
   process_every_n_frames: 3
-  resolution:
-    width: 1920
-    height: 1080
 
 frame_quality:
   min_brightness: 20
   max_brightness: 240
   blur_threshold: 50.0
 
-entry_line:
-  line_id: "noop-cam05"
-  points:
-    - [0, 0]
-    - [10, 0]
-  in_direction: "none"
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
 
-# Zones in image pixel coordinates (1920x1080).
-zones:
-  - zone_id: "cashier-side"        # behind counter, where staff stand
-    type: "staff"
-    polygon:
-      - [200, 200]
-      - [850, 200]
-      - [850, 700]
-      - [200, 700]
+  entry_counting:
+    enabled: false
+    reason: "counter_view_no_store_entrance_visible"
 
-  - zone_id: "customer-side"       # in front of counter, where customers pay
-    type: "checkout"
-    polygon:
-      - [200, 700]
-      - [1200, 700]
-      - [1200, 1080]
-      - [200, 1080]
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "cashier-side"
+        type: "staff"
+        polygon:
+          - [200, 200]
+          - [850, 200]
+          - [850, 700]
+          - [200, 700]
 
-  - zone_id: "back-storage"        # upper-right back room (ignored for counts)
-    type: "ignore"
-    polygon:
-      - [800, 0]
-      - [1400, 0]
-      - [1400, 400]
-      - [800, 400]
+      - zone_id: "customer-side"
+        type: "checkout"
+        polygon:
+          - [200, 700]
+          - [1200, 700]
+          - [1200, 1080]
+          - [200, 1080]
+
+      - zone_id: "back-storage"
+        type: "ignore"
+        polygon:
+          - [800, 0]
+          - [1400, 0]
+          - [1400, 400]
+          - [800, 400]
+
+  transaction_correlation:
+    enabled: true
 
 privacy_masks: []

@@ -1,64 +1,73 @@
-# CAM 3 — THE CRITICAL CAMERA. Mounted looking at the entrance door from inside.
-# Wood floor (top-left) = inside store. Dark tile floor (bottom-right) = mall corridor.
-# People walking IN cross from the dark tile area into the wood floor area.
-# Purpose: entry/exit counting (footfall).
+# CAM 3 — Side-angle camera at the doorway, mostly sees the mall corridor outside.
+# After diagnostic analysis (see data/debug/cam-03_track_overlay.png) we found that
+# the door threshold is heavily obstructed by glass in this angle and most tracks
+# are people walking past in the corridor.
+#
+# Decision: disable entry_counting here (CAM 1 is the entry counter).
+# Keep zone tracking active so we still get a useful business signal:
+# "store-front passerby traffic" — how many people walk past the storefront.
 
 schema_version: "1.0"
-config_version: "cam-03-v2"
+config_version: "cam-03-v3"
 
 camera_id: "cam-03"
 store_id: "brigade-bangalore"
-description: "Entrance camera — counts entries and exits"
-purpose: "entry_exit_counting"
-coordinate_system: "image_pixels"
+camera_role: "storefront_corridor_view"
+description: "Side-angle camera; corridor traffic and storefront passerby tracking"
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 1920
+  image_height: 1080
 
 video:
   path: "/app/data/videos/extracted/CCTV Footage/CAM 3.mp4"
   source_fps: 30
   process_every_n_frames: 3
-  resolution:
-    width: 1920
-    height: 1080
 
 frame_quality:
   min_brightness: 20
   max_brightness: 240
   blur_threshold: 50.0
 
-# THE ENTRY LINE — defined in image pixel coordinates.
-# A vertical-ish line down the middle of the door threshold.
-# Entering the store = footpoint crosses from RIGHT side of line to LEFT side.
-entry_line:
-  line_id: "entry-main-door"
-  points:
-    - [900, 100]    # top of door area
-    - [700, 1000]   # bottom of door area (slight diagonal due to camera angle)
-  in_direction: "negative_x"   # moving LEFT in image = into store
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
 
-# Zones to distinguish "approaching door", "in doorway", and "passing by on street"
-zones:
-  - zone_id: "inside-store"        # wood floor area = already inside
-    type: "transit"
-    polygon:
-      - [0, 0]
-      - [700, 0]
-      - [500, 1000]
-      - [0, 1000]
+  entry_counting:
+    enabled: false
+    reason: "door_threshold_obstructed_by_glass_in_this_angle"
 
-  - zone_id: "doorway-threshold"   # the actual doorway / mat area
-    type: "transit"
-    polygon:
-      - [500, 100]
-      - [950, 100]
-      - [800, 1000]
-      - [400, 1000]
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "inside-store"
+        type: "transit"
+        polygon:
+          - [0, 0]
+          - [700, 0]
+          - [500, 1000]
+          - [0, 1000]
 
-  - zone_id: "outside-corridor"    # dark tile / mall area
-    type: "transit"
-    polygon:
-      - [800, 0]
-      - [1920, 0]
-      - [1920, 1080]
-      - [600, 1080]
+      - zone_id: "doorway-threshold"
+        type: "transit"
+        polygon:
+          - [500, 100]
+          - [950, 100]
+          - [800, 1000]
+          - [400, 1000]
+
+      - zone_id: "outside-corridor"
+        type: "transit"
+        polygon:
+          - [800, 0]
+          - [1920, 0]
+          - [1920, 1080]
+          - [600, 1080]
+
+  transaction_correlation:
+    enabled: false
 
 privacy_masks: []

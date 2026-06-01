@@ -1,77 +1,86 @@
-# CAM 2 — Mounted above entrance, facing BOTTOM wall (makeup brands).
-# Brands visible: L'OREAL, ALPS, MARS, SWISS BEAUTY, LAKME, FACES CANADA, MAYBELLINE.
-# Accessories + PMU vanity also visible on the left.
-# Purpose: zone tracking, dwell measurement, browse behavior (makeup wall).
+# CAM 2 — Mounted above entrance, facing IN. Makeup brands wall + accessories.
+# Same physical mount as CAM 1, slightly different angle covering opposite wall.
+# We use this primarily for zone tracking on the makeup side.
 
 schema_version: "1.0"
-config_version: "cam-02-v2"
+config_version: "cam-02-v3"
 
 camera_id: "cam-02"
 store_id: "brigade-bangalore"
-description: "Makeup wall view from above entrance"
-purpose: "zone_tracking_makeup"
-coordinate_system: "image_pixels"
+camera_role: "makeup_and_accessories_view"
+description: "Above-door camera, looks IN, sees makeup wall + PMU vanity"
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 1920
+  image_height: 1080
 
 video:
   path: "/app/data/videos/extracted/CCTV Footage/CAM 2.mp4"
   source_fps: 30
   process_every_n_frames: 3
-  resolution:
-    width: 1920
-    height: 1080
 
 frame_quality:
   min_brightness: 20
   max_brightness: 240
   blur_threshold: 50.0
 
-entry_line:
-  line_id: "noop-cam02"
-  points:
-    - [0, 0]
-    - [10, 0]
-  in_direction: "none"
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
 
-# Zones in image pixel coordinates (1920x1080).
-zones:
-  - zone_id: "accessories-pmu"  # Left side: PMU vanity + accessories
-    type: "browse"
-    polygon:
-      - [0, 400]
-      - [450, 400]
-      - [450, 1080]
-      - [0, 1080]
+  # Entry counting disabled here. CAM 1 covers entries for this physical doorway.
+  # Two cameras counting the same doorway would inflate footfall.
+  entry_counting:
+    enabled: false
+    reason: "redundant_with_cam-01_for_same_doorway"
 
-  - zone_id: "makeup-left"      # L'Oreal, Alps, Mars area
-    type: "brand"
-    polygon:
-      - [450, 500]
-      - [900, 500]
-      - [900, 1080]
-      - [450, 1080]
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "accessories-pmu"
+        type: "browse"
+        polygon:
+          - [0, 400]
+          - [450, 400]
+          - [450, 1080]
+          - [0, 1080]
 
-  - zone_id: "makeup-mid"       # Swiss Beauty, Lakme
-    type: "brand"
-    polygon:
-      - [900, 500]
-      - [1350, 500]
-      - [1350, 1080]
-      - [900, 1080]
+      - zone_id: "makeup-left"
+        type: "brand"
+        polygon:
+          - [450, 500]
+          - [900, 500]
+          - [900, 1080]
+          - [450, 1080]
 
-  - zone_id: "makeup-right"     # Faces Canada, Maybelline
-    type: "brand"
-    polygon:
-      - [1350, 500]
-      - [1920, 500]
-      - [1920, 1080]
-      - [1350, 1080]
+      - zone_id: "makeup-mid"
+        type: "brand"
+        polygon:
+          - [900, 500]
+          - [1350, 500]
+          - [1350, 1080]
+          - [900, 1080]
 
-  - zone_id: "center-display"   # SUMMER island visible
-    type: "browse"
-    polygon:
-      - [600, 850]
-      - [1100, 850]
-      - [1100, 1080]
-      - [600, 1080]
+      - zone_id: "makeup-right"
+        type: "brand"
+        polygon:
+          - [1350, 500]
+          - [1920, 500]
+          - [1920, 1080]
+          - [1350, 1080]
+
+      - zone_id: "center-display"
+        type: "browse"
+        polygon:
+          - [600, 850]
+          - [1100, 850]
+          - [1100, 1080]
+          - [600, 1080]
+
+  transaction_correlation:
+    enabled: false
 
 privacy_masks: []
