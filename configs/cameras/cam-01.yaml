@@ -1,110 +1,76 @@
-# Camera configuration for cam-01 (Brigade Road, Bangalore — primary CCTV)
-# This file defines the spatial setup of one camera. Everything is data, not code.
-#
-# Coordinate systems:
-#   image coords: pixel x,y in the camera frame (origin top-left)
-#   floor coords: metres on the store floor plan (origin at one corner)
-#
-# Homography maps image -> floor. Calibration points are pairs of (image_xy, floor_xy)
-# that you can see in both the camera view AND the floor plan.
+# CAM 1 — Mounted above entrance, facing left side of store.
+# Shows shelves and products on the LEFT side of the single-room store.
+# Purpose: zone tracking, dwell measurement, browse behavior (left side).
 
 schema_version: "1.0"
 config_version: "cam-01-v1"
 
 camera_id: "cam-01"
 store_id: "brigade-bangalore"
-description: "Primary entrance + FOH camera"
+description: "Left-side store interior, mounted above entrance facing in"
+purpose: "zone_tracking_left"
 
-# Source video — populated when CCTV zip is extracted
 video:
-  path: "/app/data/videos/cam-01.mp4"     # set this to your actual video path
-  source_fps: 25                            # CCTV typical
-  process_every_n_frames: 3                 # effective ~8 FPS for inference
+  path: "/app/data/videos/extracted/CCTV Footage/CAM 1.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
   resolution:
     width: 1920
     height: 1080
 
-# Frame quality gates — if a frame fails these checks, skip detection
 frame_quality:
   min_brightness: 20
   max_brightness: 240
   blur_threshold: 50.0
 
-# Homography calibration — image (pixel) <-> floor (metres) correspondences.
-# Pick 4+ points visible in BOTH the camera image and the floor plan.
-# Filled with placeholders for now; updated after we look at real footage.
+# Placeholder calibration — replaced after frame inspection
 calibration:
   image_points:
-    - [400, 950]    # placeholder: bottom-left of entrance in image
-    - [1500, 950]   # placeholder: bottom-right of entrance in image
-    - [350, 200]    # placeholder: back-left corner in image
-    - [1600, 200]   # placeholder: back-right corner in image
+    - [400, 950]
+    - [1500, 950]
+    - [350, 200]
+    - [1600, 200]
   floor_points:
-    - [0.0, 0.0]    # placeholder: bottom-left in floor plan (metres)
-    - [8.0, 0.0]    # placeholder: store is ~8m wide
-    - [0.0, 15.0]   # placeholder: back-left
-    - [8.0, 15.0]   # placeholder: store is ~15m deep
-  reprojection_error_threshold: 50.0   # pixels; if too high, calibration is bad
+    - [0.0, 0.0]
+    - [4.0, 0.0]
+    - [0.0, 8.0]
+    - [4.0, 8.0]
+  reprojection_error_threshold: 50.0
 
-# Entry/exit line — defined in floor coordinates (metres).
-# A person crossing this line in the "in" direction = store entry event.
+# CAM 1 does NOT see the entrance, so no entry_line for footfall counting.
+# We still need this field for schema validity — set to a no-op line inside the store
+# (it will never be crossed in practice; entries come from cam-03).
 entry_line:
-  line_id: "entry-main"
+  line_id: "noop-cam01"
   points:
-    - [0.5, 1.0]
-    - [7.5, 1.0]
-  in_direction: "positive_y"   # +y = into store (away from entrance)
+    - [0.0, 7.5]
+    - [4.0, 7.5]
+  in_direction: "negative_y"
 
-# Zones — polygons in floor coordinates. Each zone has an ID and a type.
+# Zones on the left side of the store — refined after frame inspection
 zones:
-  - zone_id: "entrance"
-    type: "transit"
-    polygon:
-      - [0.0, 0.0]
-      - [8.0, 0.0]
-      - [8.0, 1.5]
-      - [0.0, 1.5]
-
-  - zone_id: "foh"   # front-of-house, main browsing area
-    type: "browse"
-    polygon:
-      - [0.0, 1.5]
-      - [8.0, 1.5]
-      - [8.0, 11.0]
-      - [0.0, 11.0]
-
-  - zone_id: "makeup-unit"
+  - zone_id: "left-shelves-front"
     type: "brand"
     polygon:
-      - [3.0, 4.0]
-      - [5.0, 4.0]
-      - [5.0, 7.0]
-      - [3.0, 7.0]
+      - [0.0, 1.0]
+      - [4.0, 1.0]
+      - [4.0, 3.0]
+      - [0.0, 3.0]
 
-  - zone_id: "nail-unit"
+  - zone_id: "left-shelves-mid"
     type: "brand"
     polygon:
-      - [1.5, 4.0]
-      - [2.5, 4.0]
-      - [2.5, 5.5]
-      - [1.5, 5.5]
+      - [0.0, 3.0]
+      - [4.0, 3.0]
+      - [4.0, 5.0]
+      - [0.0, 5.0]
 
-  - zone_id: "cash-counter"
-    type: "checkout"
+  - zone_id: "left-shelves-back"
+    type: "brand"
     polygon:
-      - [6.5, 11.0]
-      - [8.0, 11.0]
-      - [8.0, 14.0]
-      - [6.5, 14.0]
+      - [0.0, 5.0]
+      - [4.0, 5.0]
+      - [4.0, 7.0]
+      - [0.0, 7.0]
 
-  - zone_id: "staff-zone"
-    type: "staff"
-    polygon:
-      - [6.5, 11.0]
-      - [8.0, 11.0]
-      - [8.0, 15.0]
-      - [6.5, 15.0]
-
-# Privacy masks — areas to blur/blackout before detection (e.g., visible from outside)
-# Empty for now.
 privacy_masks: []

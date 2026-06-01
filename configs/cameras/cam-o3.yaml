@@ -1,0 +1,78 @@
+# CAM 3 — Mounted OUTSIDE the store, facing the entrance door.
+# Critical camera: this is how we count entries/exits (footfall).
+# People walking past on the street are visible but should NOT be counted —
+# only those crossing INTO the store via the door count as entries.
+
+schema_version: "1.0"
+config_version: "cam-03-v1"
+
+camera_id: "cam-03"
+store_id: "brigade-bangalore"
+description: "External camera facing store entrance door"
+purpose: "entry_exit_counting"
+
+video:
+  path: "/app/data/videos/extracted/CCTV Footage/CAM 3.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
+  resolution:
+    width: 1920
+    height: 1080
+
+frame_quality:
+  min_brightness: 20
+  max_brightness: 240
+  blur_threshold: 50.0
+
+# Placeholder calibration — replaced after frame inspection.
+# For CAM 3 the "floor" coordinate system is the doorway plane.
+calibration:
+  image_points:
+    - [600, 950]
+    - [1300, 950]
+    - [600, 300]
+    - [1300, 300]
+  floor_points:
+    - [0.0, 0.0]
+    - [2.0, 0.0]
+    - [0.0, 3.0]
+    - [2.0, 3.0]
+  reprojection_error_threshold: 50.0
+
+# THIS is the actual entry line of the system — crossing this = store entry/exit.
+# Refined after frame inspection. Placed at the doorway threshold.
+entry_line:
+  line_id: "entry-main-door"
+  points:
+    - [0.2, 1.5]
+    - [1.8, 1.5]
+  in_direction: "negative_y"   # -y = into the store (away from camera)
+
+# Zones for CAM 3 — outside-the-door zones only.
+# These help us distinguish "passing by" from "approached the door".
+zones:
+  - zone_id: "outside-passing"
+    type: "transit"
+    polygon:
+      - [0.0, 2.5]
+      - [2.0, 2.5]
+      - [2.0, 3.0]
+      - [0.0, 3.0]
+
+  - zone_id: "door-approach"
+    type: "transit"
+    polygon:
+      - [0.0, 1.5]
+      - [2.0, 1.5]
+      - [2.0, 2.5]
+      - [0.0, 2.5]
+
+  - zone_id: "doorway-inside"
+    type: "transit"
+    polygon:
+      - [0.0, 0.0]
+      - [2.0, 0.0]
+      - [2.0, 1.5]
+      - [0.0, 1.5]
+
+privacy_masks: []

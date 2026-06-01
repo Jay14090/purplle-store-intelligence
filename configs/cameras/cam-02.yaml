@@ -1,0 +1,74 @@
+# CAM 2 — Mounted above entrance, facing right side of store.
+# Shows shelves and products on the RIGHT side, billing counter visible in frame.
+# Purpose: zone tracking, dwell measurement, browse behavior (right side).
+
+schema_version: "1.0"
+config_version: "cam-02-v1"
+
+camera_id: "cam-02"
+store_id: "brigade-bangalore"
+description: "Right-side store interior, mounted above entrance facing in"
+purpose: "zone_tracking_right"
+
+video:
+  path: "/app/data/videos/extracted/CCTV Footage/CAM 2.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
+  resolution:
+    width: 1920
+    height: 1080
+
+frame_quality:
+  min_brightness: 20
+  max_brightness: 240
+  blur_threshold: 50.0
+
+# Placeholder calibration — replaced after frame inspection
+calibration:
+  image_points:
+    - [400, 950]
+    - [1500, 950]
+    - [350, 200]
+    - [1600, 200]
+  floor_points:
+    - [4.0, 0.0]
+    - [8.0, 0.0]
+    - [4.0, 8.0]
+    - [8.0, 8.0]
+  reprojection_error_threshold: 50.0
+
+# CAM 2 also doesn't see the entrance. Same no-op pattern as cam-01.
+entry_line:
+  line_id: "noop-cam02"
+  points:
+    - [4.0, 7.5]
+    - [8.0, 7.5]
+  in_direction: "negative_y"
+
+# Zones on the right side — refined after frame inspection
+zones:
+  - zone_id: "right-shelves-front"
+    type: "brand"
+    polygon:
+      - [4.0, 1.0]
+      - [8.0, 1.0]
+      - [8.0, 3.0]
+      - [4.0, 3.0]
+
+  - zone_id: "right-shelves-mid"
+    type: "brand"
+    polygon:
+      - [4.0, 3.0]
+      - [8.0, 3.0]
+      - [8.0, 5.0]
+      - [4.0, 5.0]
+
+  - zone_id: "cash-counter-approach"
+    type: "checkout"
+    polygon:
+      - [4.0, 5.0]
+      - [8.0, 5.0]
+      - [8.0, 7.0]
+      - [4.0, 7.0]
+
+privacy_masks: []

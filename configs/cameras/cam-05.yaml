@@ -1,0 +1,67 @@
+# CAM 5 — Mounted above billing counter.
+# Shows cashier and customer during transaction.
+# Critical for conversion: a person tracked at this counter likely purchased.
+# We correlate timestamps with the sales CSV to confirm.
+
+schema_version: "1.0"
+config_version: "cam-05-v1"
+
+camera_id: "cam-05"
+store_id: "brigade-bangalore"
+description: "Cash counter camera, mounted above billing area"
+purpose: "transaction_correlation"
+
+video:
+  path: "/app/data/videos/extracted/CCTV Footage/CAM 5.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
+  resolution:
+    width: 1920
+    height: 1080
+
+frame_quality:
+  min_brightness: 20
+  max_brightness: 240
+  blur_threshold: 50.0
+
+# Placeholder calibration — local frame around the counter
+calibration:
+  image_points:
+    - [400, 950]
+    - [1500, 950]
+    - [400, 300]
+    - [1500, 300]
+  floor_points:
+    - [0.0, 0.0]
+    - [3.0, 0.0]
+    - [0.0, 2.5]
+    - [3.0, 2.5]
+  reprojection_error_threshold: 50.0
+
+# No-op entry line — entries come from cam-03
+entry_line:
+  line_id: "noop-cam05"
+  points:
+    - [0.0, 2.4]
+    - [3.0, 2.4]
+  in_direction: "negative_y"
+
+# Two zones: where the cashier stands, where the customer stands
+zones:
+  - zone_id: "cashier-side"
+    type: "staff"
+    polygon:
+      - [0.0, 0.0]
+      - [3.0, 0.0]
+      - [3.0, 1.0]
+      - [0.0, 1.0]
+
+  - zone_id: "customer-side"
+    type: "checkout"
+    polygon:
+      - [0.0, 1.0]
+      - [3.0, 1.0]
+      - [3.0, 2.5]
+      - [0.0, 2.5]
+
+privacy_masks: []

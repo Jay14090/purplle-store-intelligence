@@ -1,7 +1,7 @@
 # Store-level metadata. Operating hours, sales data location, business rules.
 
 schema_version: "1.0"
-config_version: "store-profile-v1"
+config_version: "store-profile-v2"
 
 store:
   store_id: "brigade-bangalore"
@@ -13,11 +13,10 @@ store:
 operating_hours:
   open: "10:00"
   close: "22:00"
-  off_hours_action: "skip_detection"        # don't run detector outside hours
+  off_hours_action: "skip_detection"
 
 sales:
   csv_path: "/app/data/sales.csv"
-  # Column mapping — CSV columns may differ across stores
   columns:
     invoice_id: "invoice_number"
     order_id: "order_id"
@@ -30,5 +29,21 @@ sales:
   date_format: "%d-%m-%Y"
   time_format: "%H:%M:%S"
 
+# All cameras that should be processed.
+# Each camera has its own dedicated purpose — see configs/cameras/*.yaml.
+# CAM 4 is intentionally excluded: it is a backroom/storage area with no
+# customers visible throughout its footage. Documenting deliberate exclusion
+# rather than blindly processing all 5 cameras.
 cameras:
-  - "cam-01"   # add more here if multiple cameras
+  - "cam-01"   # Left side of store — zone tracking
+  - "cam-02"   # Right side of store + billing area visible — zone tracking
+  - "cam-03"   # External camera at entrance — footfall counting
+  - "cam-05"   # Cash counter — transaction correlation
+
+# Pipeline orchestration order — we process cameras in this order.
+# cam-03 first because footfall is the most critical metric.
+processing_order:
+  - "cam-03"   # Footfall (primary metric source)
+  - "cam-01"   # Left-side browsing
+  - "cam-02"   # Right-side browsing
+  - "cam-05"   # Cash counter correlation
