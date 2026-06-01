@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+env/
+venv/
+.venv/
+ENV/
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# Data — never commit videos or large files
+data/videos/*
+!data/videos/.gitkeep
+data/debug/*
+!data/debug/.gitkeep
+data/*.db
+data/*.db-wal
+data/*.db-shm
+data/*.sqlite
+data/*.sqlite3
+
+# Model weights — bake into Docker image, don't commit
+*.onnx
+*.pt
+*.weights
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Secrets / env
+.env
+.env.local
+*.key
+*.pem
+
+# Docker
+docker-compose.override.yml
+
+# Logs
+*.log
+logs/
