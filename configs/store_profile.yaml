@@ -1,0 +1,34 @@
+# Store-level metadata. Operating hours, sales data location, business rules.
+
+schema_version: "1.0"
+config_version: "store-profile-v1"
+
+store:
+  store_id: "brigade-bangalore"
+  store_name: "Brigade_Bangalore"
+  internal_store_code: "ST1008"
+  city: "Bangalore"
+  timezone: "Asia/Kolkata"
+
+operating_hours:
+  open: "10:00"
+  close: "22:00"
+  off_hours_action: "skip_detection"        # don't run detector outside hours
+
+sales:
+  csv_path: "/app/data/sales.csv"
+  # Column mapping — CSV columns may differ across stores
+  columns:
+    invoice_id: "invoice_number"
+    order_id: "order_id"
+    timestamp_date: "order_date"
+    timestamp_time: "order_time"
+    salesperson_id: "salesperson_id"
+    salesperson_name: "salesperson_name"
+    amount: "total_amount"
+    store_id: "store_id"
+  date_format: "%d-%m-%Y"
+  time_format: "%H:%M:%S"
+
+cameras:
+  - "cam-01"   # add more here if multiple cameras

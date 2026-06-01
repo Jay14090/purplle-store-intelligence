@@ -1,0 +1,45 @@
+# Global thresholds for detection, tracking, and business logic.
+# Every numeric threshold the system uses MUST live here, not in code.
+
+schema_version: "1.0"
+config_version: "thresholds-v1"
+
+# Line-crossing logic
+line_crossing:
+  hysteresis_frames: 3              # must be on new side for N consecutive frames
+  min_track_age_frames: 5           # ignore tracks younger than this
+  cooldown_seconds: 2.0             # same track can't fire entry/exit twice within this window
+
+# Session definitions
+sessions:
+  min_dwell_seconds: 2              # below this, treat as noise (not a real visit)
+  session_close_seconds: 30         # track gone for this long = session closed
+  engagement_dwell_seconds: 30      # dwell threshold for "engaged" in funnel
+  high_intent_min_zones: 2          # visit at least this many zones to be high-intent
+
+# Staff vs customer classification (probabilistic scoring)
+staff_scoring:
+  long_duration_seconds: 3600       # over 1hr = strong staff signal
+  cash_zone_dominance_pct: 0.30     # over 30% time at cash counter = staff signal
+  staff_zone_dominance_pct: 0.40    # over 40% in staff-only zone = staff signal
+  multi_session_threshold: 3        # appearing 3+ times in day = staff signal
+  confidence_threshold: 0.60        # only label as staff if score >= this
+
+# Re-entry handling (within-camera)
+reentry:
+  time_window_seconds: 600          # 10 minutes
+  histogram_similarity_threshold: 0.75
+  merge_confidence_threshold: 0.70  # only merge sessions if confidence >= this
+
+# Conversion correlation
+conversion:
+  sale_match_window_seconds: 300    # ±5 min between session end and sale timestamp
+  cash_zone_dwell_min_seconds: 20   # min cash counter time to be a purchase candidate
+  purchase_likelihood_threshold: 0.50
+
+# Anomaly detection
+anomalies:
+  footfall_zscore_threshold: 2.0    # sigma above/below rolling mean
+  min_hourly_footfall_for_conversion: 10  # avoid noise on quiet hours
+  conversion_drop_pct: 0.30         # 30% drop vs rolling median triggers alert
+  long_dwell_no_zones_seconds: 600  # 10 min dwell with no zone visit = anomaly

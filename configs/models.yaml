@@ -1,0 +1,25 @@
+# Model configuration. Versions are stamped onto every event we emit.
+
+schema_version: "1.0"
+config_version: "models-v1"
+
+detector:
+  model_name: "yolo11n"
+  model_path: "/app/models/yolo11n.onnx"   # baked into pipeline Docker image
+  model_version: "yolo11n-coco-pretrained"
+  framework: "onnxruntime"
+  device: "cuda"                            # falls back to cpu if cuda unavailable
+  confidence_threshold: 0.35
+  nms_iou_threshold: 0.45
+  image_size: 640
+  classes_of_interest: [0]                  # COCO class 0 = "person"
+
+tracker:
+  tracker_name: "bytetrack"
+  tracker_version: "bytetrack-ultralytics-default"
+  config_path: "/app/configs/tracker/bytetrack.yaml"
+  track_high_threshold: 0.5
+  track_low_threshold: 0.1
+  new_track_threshold: 0.6
+  track_buffer: 30                          # frames a track survives without detection
+  match_threshold: 0.8
