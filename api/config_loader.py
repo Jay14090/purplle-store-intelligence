@@ -8,9 +8,12 @@ If any config is malformed, the app refuses to start. This is intentional:
 silent fallback to defaults would be a form of verification hardcoding.
 
 Every event the system emits will carry these config versions for replay & audit.
+
+Note: Zones and entry lines are defined in IMAGE PIXEL coordinates (not floor metres).
+This is a deliberate design choice — see CHOICES.md.
 """
 from pathlib import Path
-from typing import List, Literal, Tuple
+from typing import List, Literal, Optional, Tuple
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator
@@ -34,28 +37,22 @@ class FrameQuality(BaseModel):
 
 
 class CalibrationConfig(BaseModel):
-    image_points: List[Tuple[float, float]]
-    floor_points: List[Tuple[float, float]]
-    reprojection_error_threshold: float = Field(gt=0)
-
-    @field_validator("floor_points")
-    @classmethod
-    def equal_length(cls, v, info):
-        image_points = info.data.get("image_points", [])
-        if len(v) != len(image_points):
-            raise ValueError(
-                f"image_points and floor_points must have equal length "
-                f"(got {len(image_points)} and {len(v)})"
-            )
-        if len(v) < 4:
-            raise ValueError("at least 4 calibration point pairs are required")
-        return v
+    """Optional calibration. Kept for documentation / future use, but the
+    runtime pipeline does NOT use this for zone math (image-pixel zones instead)."""
+    image_points: List[Tuple[float, float]] = []
+    floor_points: List[Tuple[float, float]] = []
+    reprojection_error_threshold: float = Field(default=100.0, gt=0)
 
 
 class EntryLine(BaseModel):
+    """Entry line in image pixel coordinates.
+    A track's footpoint crossing this line counts as an entry/exit event."""
     line_id: str
     points: List[Tuple[float, float]]
-    in_direction: Literal["positive_x", "negative_x", "positive_y", "negative_y"]
+    in_direction: Literal[
+        "positive_x", "negative_x", "positive_y", "negative_y",
+        "none"  # use 'none' for cameras that don't do entry counting
+    ]
 
     @field_validator("points")
     @classmethod
@@ -66,8 +63,9 @@ class EntryLine(BaseModel):
 
 
 class Zone(BaseModel):
+    """Zone polygon in image pixel coordinates."""
     zone_id: str
-    type: Literal["transit", "browse", "brand", "checkout", "staff"]
+    type: Literal["transit", "browse", "brand", "checkout", "staff", "ignore"]
     polygon: List[Tuple[float, float]]
 
     @field_validator("polygon")
@@ -84,9 +82,11 @@ class CameraConfig(BaseModel):
     camera_id: str
     store_id: str
     description: str = ""
+    purpose: str = ""
+    coordinate_system: Literal["image_pixels"] = "image_pixels"
     video: VideoConfig
     frame_quality: FrameQuality
-    calibration: CalibrationConfig
+    calibration: Optional[CalibrationConfig] = None
     entry_line: EntryLine
     zones: List[Zone]
     privacy_masks: List = []
@@ -221,6 +221,7 @@ class StoreProfileConfig(BaseModel):
     operating_hours: OperatingHours
     sales: SalesConfig
     cameras: List[str]
+    processing_order: Optional[List[str]] = None
 
 
 # -----------------------------------------------------------------------------
@@ -228,14 +229,12 @@ class StoreProfileConfig(BaseModel):
 # -----------------------------------------------------------------------------
 
 class SystemConfig(BaseModel):
-    """All configs bundled together. Exposes version info for event stamping."""
-    cameras: dict   # camera_id -> CameraConfig
+    cameras: dict
     thresholds: ThresholdsConfig
     models: ModelsConfig
     store_profile: StoreProfileConfig
 
     def version_stamp(self) -> dict:
-        """Returns a dict of all config versions for event stamping & replay."""
         return {
             "thresholds_version": self.thresholds.config_version,
             "models_version": self.models.config_version,
@@ -253,7 +252,6 @@ class SystemConfig(BaseModel):
 # -----------------------------------------------------------------------------
 
 class ConfigLoadError(Exception):
-    """Raised when any config is malformed. App should refuse to start."""
     pass
 
 
@@ -268,31 +266,23 @@ def _load_yaml(path: Path) -> dict:
 
 
 def load_system_config(configs_dir: str = "/app/configs") -> SystemConfig:
-    """
-    Loads and validates all configs. Raises ConfigLoadError on any failure.
-    Call this at app startup; if it raises, the app must NOT start.
-    """
     base = Path(configs_dir)
 
-    # Load thresholds
     try:
         thresholds = ThresholdsConfig(**_load_yaml(base / "thresholds.yaml"))
     except ValidationError as e:
         raise ConfigLoadError(f"thresholds.yaml validation failed:\n{e}")
 
-    # Load models
     try:
         models = ModelsConfig(**_load_yaml(base / "models.yaml"))
     except ValidationError as e:
         raise ConfigLoadError(f"models.yaml validation failed:\n{e}")
 
-    # Load store profile
     try:
         store_profile = StoreProfileConfig(**_load_yaml(base / "store_profile.yaml"))
     except ValidationError as e:
         raise ConfigLoadError(f"store_profile.yaml validation failed:\n{e}")
 
-    # Load every camera referenced in the store profile
     cameras: dict = {}
     cameras_dir = base / "cameras"
     for cam_id in store_profile.cameras:

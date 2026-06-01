@@ -1,19 +1,20 @@
-# CAM 3 — Mounted OUTSIDE the store, facing the entrance door.
-# Critical camera: this is how we count entries/exits (footfall).
-# People walking past on the street are visible but should NOT be counted —
-# only those crossing INTO the store via the door count as entries.
+# CAM 3 — THE CRITICAL CAMERA. Mounted looking at the entrance door from inside.
+# Wood floor (top-left) = inside store. Dark tile floor (bottom-right) = mall corridor.
+# People walking IN cross from the dark tile area into the wood floor area.
+# Purpose: entry/exit counting (footfall).
 
 schema_version: "1.0"
-config_version: "cam-03-v1"
+config_version: "cam-03-v2"
 
 camera_id: "cam-03"
 store_id: "brigade-bangalore"
-description: "External camera facing store entrance door"
+description: "Entrance camera — counts entries and exits"
 purpose: "entry_exit_counting"
+coordinate_system: "image_pixels"
 
 video:
   path: "/app/data/videos/extracted/CCTV Footage/CAM 3.mp4"
-  source_fps: 25
+  source_fps: 30
   process_every_n_frames: 3
   resolution:
     width: 1920
@@ -24,55 +25,40 @@ frame_quality:
   max_brightness: 240
   blur_threshold: 50.0
 
-# Placeholder calibration — replaced after frame inspection.
-# For CAM 3 the "floor" coordinate system is the doorway plane.
-calibration:
-  image_points:
-    - [600, 950]
-    - [1300, 950]
-    - [600, 300]
-    - [1300, 300]
-  floor_points:
-    - [0.0, 0.0]
-    - [2.0, 0.0]
-    - [0.0, 3.0]
-    - [2.0, 3.0]
-  reprojection_error_threshold: 50.0
-
-# THIS is the actual entry line of the system — crossing this = store entry/exit.
-# Refined after frame inspection. Placed at the doorway threshold.
+# THE ENTRY LINE — defined in image pixel coordinates.
+# A vertical-ish line down the middle of the door threshold.
+# Entering the store = footpoint crosses from RIGHT side of line to LEFT side.
 entry_line:
   line_id: "entry-main-door"
   points:
-    - [0.2, 1.5]
-    - [1.8, 1.5]
-  in_direction: "negative_y"   # -y = into the store (away from camera)
+    - [900, 100]    # top of door area
+    - [700, 1000]   # bottom of door area (slight diagonal due to camera angle)
+  in_direction: "negative_x"   # moving LEFT in image = into store
 
-# Zones for CAM 3 — outside-the-door zones only.
-# These help us distinguish "passing by" from "approached the door".
+# Zones to distinguish "approaching door", "in doorway", and "passing by on street"
 zones:
-  - zone_id: "outside-passing"
+  - zone_id: "inside-store"        # wood floor area = already inside
     type: "transit"
     polygon:
-      - [0.0, 2.5]
-      - [2.0, 2.5]
-      - [2.0, 3.0]
-      - [0.0, 3.0]
+      - [0, 0]
+      - [700, 0]
+      - [500, 1000]
+      - [0, 1000]
 
-  - zone_id: "door-approach"
+  - zone_id: "doorway-threshold"   # the actual doorway / mat area
     type: "transit"
     polygon:
-      - [0.0, 1.5]
-      - [2.0, 1.5]
-      - [2.0, 2.5]
-      - [0.0, 2.5]
+      - [500, 100]
+      - [950, 100]
+      - [800, 1000]
+      - [400, 1000]
 
-  - zone_id: "doorway-inside"
+  - zone_id: "outside-corridor"    # dark tile / mall area
     type: "transit"
     polygon:
-      - [0.0, 0.0]
-      - [2.0, 0.0]
-      - [2.0, 1.5]
-      - [0.0, 1.5]
+      - [800, 0]
+      - [1920, 0]
+      - [1920, 1080]
+      - [600, 1080]
 
 privacy_masks: []

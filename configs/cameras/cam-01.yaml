@@ -1,18 +1,19 @@
-# CAM 1 — Mounted above entrance, facing left side of store.
-# Shows shelves and products on the LEFT side of the single-room store.
-# Purpose: zone tracking, dwell measurement, browse behavior (left side).
+# CAM 1 — Mounted above entrance, facing TOP wall of store (skincare brands).
+# Brands visible: FARMSTAY, THE FACE SHOP, GOOD VIBES, derma co, Minimalist, Aqualogica.
+# Purpose: zone tracking, dwell measurement, browse behavior (skincare wall).
 
 schema_version: "1.0"
-config_version: "cam-01-v1"
+config_version: "cam-01-v2"
 
 camera_id: "cam-01"
 store_id: "brigade-bangalore"
-description: "Left-side store interior, mounted above entrance facing in"
-purpose: "zone_tracking_left"
+description: "Skincare wall view from above entrance"
+purpose: "zone_tracking_skincare"
+coordinate_system: "image_pixels"
 
 video:
   path: "/app/data/videos/extracted/CCTV Footage/CAM 1.mp4"
-  source_fps: 25
+  source_fps: 30
   process_every_n_frames: 3
   resolution:
     width: 1920
@@ -23,54 +24,55 @@ frame_quality:
   max_brightness: 240
   blur_threshold: 50.0
 
-# Placeholder calibration — replaced after frame inspection
-calibration:
-  image_points:
-    - [400, 950]
-    - [1500, 950]
-    - [350, 200]
-    - [1600, 200]
-  floor_points:
-    - [0.0, 0.0]
-    - [4.0, 0.0]
-    - [0.0, 8.0]
-    - [4.0, 8.0]
-  reprojection_error_threshold: 50.0
-
-# CAM 1 does NOT see the entrance, so no entry_line for footfall counting.
-# We still need this field for schema validity — set to a no-op line inside the store
-# (it will never be crossed in practice; entries come from cam-03).
+# CAM 1 does NOT see the entrance — no entry counting from this camera.
 entry_line:
   line_id: "noop-cam01"
   points:
-    - [0.0, 7.5]
-    - [4.0, 7.5]
-  in_direction: "negative_y"
+    - [0, 0]
+    - [10, 0]
+  in_direction: "none"
 
-# Zones on the left side of the store — refined after frame inspection
+# Zones in IMAGE PIXEL coordinates (1920x1080 frame).
+# Polygons cover the FLOOR area where customers stand to browse each section.
 zones:
-  - zone_id: "left-shelves-front"
+  - zone_id: "skincare-left"  # Farmstay + The Face Shop area
     type: "brand"
     polygon:
-      - [0.0, 1.0]
-      - [4.0, 1.0]
-      - [4.0, 3.0]
-      - [0.0, 3.0]
+      - [50, 700]
+      - [650, 700]
+      - [650, 1080]
+      - [50, 1080]
 
-  - zone_id: "left-shelves-mid"
+  - zone_id: "skincare-mid"   # Good Vibes + derma co
     type: "brand"
     polygon:
-      - [0.0, 3.0]
-      - [4.0, 3.0]
-      - [4.0, 5.0]
-      - [0.0, 5.0]
+      - [650, 700]
+      - [1200, 700]
+      - [1200, 1080]
+      - [650, 1080]
 
-  - zone_id: "left-shelves-back"
+  - zone_id: "skincare-right" # Minimalist + Aqualogica
     type: "brand"
     polygon:
-      - [0.0, 5.0]
-      - [4.0, 5.0]
-      - [4.0, 7.0]
-      - [0.0, 7.0]
+      - [1200, 600]
+      - [1700, 600]
+      - [1700, 1080]
+      - [1200, 1080]
+
+  - zone_id: "makeup-vanity"  # Right-side vanity table where customers test
+    type: "browse"
+    polygon:
+      - [1500, 300]
+      - [1920, 300]
+      - [1920, 900]
+      - [1500, 900]
+
+  - zone_id: "center-island"  # SUMMER central display
+    type: "browse"
+    polygon:
+      - [600, 850]
+      - [1100, 850]
+      - [1100, 1080]
+      - [600, 1080]
 
 privacy_masks: []
