@@ -1,11 +1,10 @@
 """
 Purplle Store Intelligence — API service.
 
-Phase 0 + 0.5 + 6:
 - Boots immediately, returns /health from the very first second
 - Loads & validates all configs at startup
-- If configs are malformed, /health reports degraded (does NOT crash the app)
 - Exposes /config endpoints for transparency and reviewer inspection
+- /config/capabilities reports per-camera analytics capability declarations
 """
 from datetime import datetime, timezone
 from typing import Optional
@@ -17,13 +16,9 @@ from config_loader import SystemConfig, load_system_config, ConfigLoadError
 app = FastAPI(
     title="Purplle Store Intelligence API",
     description="Real-time store analytics from CCTV footage",
-    version="0.2.0",
+    version="0.3.0",
 )
 
-
-# -----------------------------------------------------------------------------
-# Application state — populated at startup
-# -----------------------------------------------------------------------------
 
 class AppState:
     config: Optional[SystemConfig] = None
@@ -36,30 +31,24 @@ state = AppState()
 
 @app.on_event("startup")
 def load_configs():
-    """Load and validate all configs. If it fails, store the error but keep
-    the API up so /health can report the problem honestly (no silent fallback)."""
     try:
         state.config = load_system_config("/app/configs")
-        print(f"[startup] Loaded configs successfully. Version stamp: "
-              f"{state.config.version_stamp()}")
+        print(
+            f"[startup] Loaded configs successfully. Version stamp: "
+            f"{state.config.version_stamp()}"
+        )
+        print(
+            f"[startup] Capability summary: "
+            f"{state.config.capability_summary()}"
+        )
     except ConfigLoadError as e:
         state.config = None
         state.config_error = str(e)
         print(f"[startup] CONFIG LOAD FAILED:\n{e}")
 
 
-# -----------------------------------------------------------------------------
-# Health & meta endpoints
-# -----------------------------------------------------------------------------
-
 @app.get("/health")
 def health():
-    """
-    Liveness probe.
-
-    Returns 200 always (so docker compose can see the container is up),
-    but reports `config_status` so the dashboard can show degraded state.
-    """
     return {
         "status": "ok",
         "service": "purplle-store-intelligence-api",
@@ -77,16 +66,12 @@ def root():
         "docs": "/docs",
         "health": "/health",
         "config": "/config",
+        "capabilities": "/config/capabilities",
     }
 
 
-# -----------------------------------------------------------------------------
-# Config introspection endpoints
-# -----------------------------------------------------------------------------
-
 @app.get("/config")
 def get_config_summary():
-    """Returns a summary of all loaded configs. Lets reviewers see version stamps."""
     if state.config is None:
         raise HTTPException(status_code=503, detail={
             "error": "config not loaded",
@@ -101,6 +86,47 @@ def get_config_summary():
             "open": state.config.store_profile.operating_hours.open,
             "close": state.config.store_profile.operating_hours.close,
         },
+    }
+
+
+@app.get("/config/capabilities")
+def get_capabilities():
+    """
+    Per-camera capability declarations.
+
+    This is the source of truth for what analytics each camera produces.
+    Entry counting, zone tracking, and transaction correlation each have
+    enabled/disabled status with explicit reasons when disabled.
+
+    Reviewers running on unseen footage can see immediately which cameras
+    were calibrated for what.
+    """
+    if state.config is None:
+        raise HTTPException(status_code=503, detail="config not loaded")
+
+    caps = state.config.capability_summary()
+
+    # Compute aggregate "what's available system-wide" flags
+    any_entry = any(c["entry_counting"]["enabled"] for c in caps.values())
+    any_zones = any(c["zone_tracking"]["enabled"] for c in caps.values())
+    any_txn = any(c["transaction_correlation"]["enabled"] for c in caps.values())
+
+    return {
+        "system_capabilities": {
+            "footfall_measurement_available": any_entry,
+            "zone_analytics_available": any_zones,
+            "transaction_correlation_available": any_txn,
+        },
+        "per_camera": caps,
+        "cameras_calibrated_for_entry_counting": [
+            cid for cid, c in caps.items() if c["entry_counting"]["enabled"]
+        ],
+        "cameras_calibrated_for_zone_tracking": [
+            cid for cid, c in caps.items() if c["zone_tracking"]["enabled"]
+        ],
+        "cameras_calibrated_for_transactions": [
+            cid for cid, c in caps.items() if c["transaction_correlation"]["enabled"]
+        ],
     }
 
 

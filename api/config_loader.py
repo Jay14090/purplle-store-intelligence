@@ -1,33 +1,32 @@
 """
 Config loader and validator.
 
-Loads all YAML configs at startup, validates them with Pydantic, and exposes
-typed objects to the rest of the app.
-
+Loads all YAML configs at startup, validates them with Pydantic.
 If any config is malformed, the app refuses to start. This is intentional:
 silent fallback to defaults would be a form of verification hardcoding.
 
-Every event the system emits will carry these config versions for replay & audit.
+Camera configs use a capabilities-based structure: each camera declares
+which analytics modules are calibrated for it. The pipeline runtime gates
+its behavior on these capabilities — uncalibrated modules are skipped
+with explicit data_quality flags instead of producing wrong numbers.
 
-Note: Zones and entry lines are defined in IMAGE PIXEL coordinates (not floor metres).
-This is a deliberate design choice — see CHOICES.md.
+Every event the system emits carries these config versions for replay & audit.
 """
 from pathlib import Path
 from typing import List, Literal, Optional, Tuple
 
 import yaml
-from pydantic import BaseModel, Field, ValidationError, field_validator
+from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
 
 # -----------------------------------------------------------------------------
-# Camera config
+# Camera config — new capabilities-based structure
 # -----------------------------------------------------------------------------
 
 class VideoConfig(BaseModel):
     path: str
     source_fps: int = Field(gt=0, le=120)
     process_every_n_frames: int = Field(ge=1, le=30)
-    resolution: dict
 
 
 class FrameQuality(BaseModel):
@@ -36,34 +35,48 @@ class FrameQuality(BaseModel):
     blur_threshold: float = Field(ge=0)
 
 
-class CalibrationConfig(BaseModel):
-    """Optional calibration. Kept for documentation / future use, but the
-    runtime pipeline does NOT use this for zone math (image-pixel zones instead)."""
-    image_points: List[Tuple[float, float]] = []
-    floor_points: List[Tuple[float, float]] = []
-    reprojection_error_threshold: float = Field(default=100.0, gt=0)
+class CalibrationMetadata(BaseModel):
+    coordinate_space: Literal["original_frame"] = "original_frame"
+    image_width: int = Field(gt=0, le=10000)
+    image_height: int = Field(gt=0, le=10000)
 
 
-class EntryLine(BaseModel):
-    """Entry line in image pixel coordinates.
-    A track's footpoint crossing this line counts as an entry/exit event."""
-    line_id: str
-    points: List[Tuple[float, float]]
-    in_direction: Literal[
-        "positive_x", "negative_x", "positive_y", "negative_y",
-        "none"  # use 'none' for cameras that don't do entry counting
-    ]
+class DetectionCapability(BaseModel):
+    enabled: bool = True
 
-    @field_validator("points")
-    @classmethod
-    def exactly_two_points(cls, v):
-        if len(v) != 2:
-            raise ValueError("entry_line.points must contain exactly 2 points")
-        return v
+
+class TrackingCapability(BaseModel):
+    enabled: bool = True
+
+
+class EntryCountingCapability(BaseModel):
+    enabled: bool
+    line_id: Optional[str] = None
+    points: Optional[List[Tuple[float, float]]] = None
+    direction: Optional[Literal[
+        "positive_x", "negative_x", "positive_y", "negative_y"
+    ]] = None
+    reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_when_enabled(self):
+        if self.enabled:
+            if self.line_id is None or not self.line_id.strip():
+                raise ValueError(
+                    "entry_counting.enabled=true requires a non-empty line_id"
+                )
+            if not self.points or len(self.points) != 2:
+                raise ValueError(
+                    "entry_counting.enabled=true requires exactly 2 line points"
+                )
+            if self.direction is None:
+                raise ValueError(
+                    "entry_counting.enabled=true requires a direction"
+                )
+        return self
 
 
 class Zone(BaseModel):
-    """Zone polygon in image pixel coordinates."""
     zone_id: str
     type: Literal["transit", "browse", "brand", "checkout", "staff", "ignore"]
     polygon: List[Tuple[float, float]]
@@ -76,20 +89,18 @@ class Zone(BaseModel):
         return v
 
 
-class CameraConfig(BaseModel):
-    schema_version: str
-    config_version: str
-    camera_id: str
-    store_id: str
-    description: str = ""
-    purpose: str = ""
-    coordinate_system: Literal["image_pixels"] = "image_pixels"
-    video: VideoConfig
-    frame_quality: FrameQuality
-    calibration: Optional[CalibrationConfig] = None
-    entry_line: EntryLine
-    zones: List[Zone]
-    privacy_masks: List = []
+class ZoneTrackingCapability(BaseModel):
+    enabled: bool
+    zones: List[Zone] = []
+    reason: Optional[str] = None
+
+    @model_validator(mode="after")
+    def validate_when_enabled(self):
+        if self.enabled and len(self.zones) == 0:
+            raise ValueError(
+                "zone_tracking.enabled=true requires at least one zone"
+            )
+        return self
 
     @field_validator("zones")
     @classmethod
@@ -100,8 +111,63 @@ class CameraConfig(BaseModel):
         return v
 
 
+class TransactionCorrelationCapability(BaseModel):
+    enabled: bool
+    reason: Optional[str] = None
+
+
+class Capabilities(BaseModel):
+    detection: DetectionCapability
+    tracking: TrackingCapability
+    entry_counting: EntryCountingCapability
+    zone_tracking: ZoneTrackingCapability
+    transaction_correlation: TransactionCorrelationCapability
+
+
+class CameraConfig(BaseModel):
+    schema_version: str
+    config_version: str
+    camera_id: str
+    store_id: str
+    camera_role: str = ""
+    description: str = ""
+    calibration: CalibrationMetadata
+    video: VideoConfig
+    frame_quality: FrameQuality
+    capabilities: Capabilities
+    privacy_masks: List = []
+
+    @model_validator(mode="after")
+    def validate_geometry_bounds(self):
+        """Verify that all calibrated coordinates fall within image bounds."""
+        w = self.calibration.image_width
+        h = self.calibration.image_height
+
+        # Entry line bounds check
+        if self.capabilities.entry_counting.enabled:
+            pts = self.capabilities.entry_counting.points or []
+            for i, (x, y) in enumerate(pts):
+                if not (0 <= x <= w) or not (0 <= y <= h):
+                    raise ValueError(
+                        f"entry_counting line point {i} ({x},{y}) "
+                        f"is outside image bounds {w}x{h}"
+                    )
+
+        # Zone polygon bounds check
+        if self.capabilities.zone_tracking.enabled:
+            for z in self.capabilities.zone_tracking.zones:
+                for i, (x, y) in enumerate(z.polygon):
+                    if not (0 <= x <= w) or not (0 <= y <= h):
+                        raise ValueError(
+                            f"zone '{z.zone_id}' polygon vertex {i} ({x},{y}) "
+                            f"is outside image bounds {w}x{h}"
+                        )
+
+        return self
+
+
 # -----------------------------------------------------------------------------
-# Thresholds config
+# Thresholds config (unchanged from before)
 # -----------------------------------------------------------------------------
 
 class LineCrossingThresholds(BaseModel):
@@ -156,7 +222,7 @@ class ThresholdsConfig(BaseModel):
 
 
 # -----------------------------------------------------------------------------
-# Models config
+# Models config (unchanged)
 # -----------------------------------------------------------------------------
 
 class DetectorConfig(BaseModel):
@@ -190,7 +256,7 @@ class ModelsConfig(BaseModel):
 
 
 # -----------------------------------------------------------------------------
-# Store profile config
+# Store profile config (unchanged)
 # -----------------------------------------------------------------------------
 
 class StoreInfo(BaseModel):
@@ -225,7 +291,7 @@ class StoreProfileConfig(BaseModel):
 
 
 # -----------------------------------------------------------------------------
-# Top-level config bundle
+# Top-level bundle
 # -----------------------------------------------------------------------------
 
 class SystemConfig(BaseModel):
@@ -245,6 +311,32 @@ class SystemConfig(BaseModel):
             "detector_version": self.models.detector.model_version,
             "tracker_version": self.models.tracker.tracker_version,
         }
+
+    def capability_summary(self) -> dict:
+        """Returns a per-camera capabilities summary for /config/capabilities endpoint."""
+        out = {}
+        for cid, cam in self.cameras.items():
+            caps = cam.capabilities
+            out[cid] = {
+                "camera_role": cam.camera_role,
+                "detection": caps.detection.enabled,
+                "tracking": caps.tracking.enabled,
+                "entry_counting": {
+                    "enabled": caps.entry_counting.enabled,
+                    "line_id": caps.entry_counting.line_id,
+                    "reason": caps.entry_counting.reason,
+                },
+                "zone_tracking": {
+                    "enabled": caps.zone_tracking.enabled,
+                    "zone_count": len(caps.zone_tracking.zones) if caps.zone_tracking.enabled else 0,
+                    "reason": caps.zone_tracking.reason,
+                },
+                "transaction_correlation": {
+                    "enabled": caps.transaction_correlation.enabled,
+                    "reason": caps.transaction_correlation.reason,
+                },
+            }
+        return out
 
 
 # -----------------------------------------------------------------------------
