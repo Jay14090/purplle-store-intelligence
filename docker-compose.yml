@@ -9,8 +9,10 @@ services:
     volumes:
       - ./data:/app/data
       - ./configs:/app/configs
+      - ./shared:/app/shared        # NEW: shared modules accessible to API
     environment:
       - PYTHONUNBUFFERED=1
+      - PYTHONPATH=/app
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://localhost:8000/health', timeout=3)"]
@@ -27,7 +29,8 @@ services:
     volumes:
       - ./data:/app/data
       - ./configs:/app/configs
+      - ./shared:/app/shared        # NEW: shared modules accessible to pipeline
     environment:
       - PYTHONUNBUFFERED=1
-    # Pipeline runs once and exits — don't auto-restart
+      - PYTHONPATH=/app
     restart: "no"
