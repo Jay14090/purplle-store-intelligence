@@ -2,26 +2,31 @@
 Purplle Store Intelligence — API service.
 
 Endpoints:
-  /health, /                — liveness & basic info
-  /config                   — config summary + version stamps
-  /config/capabilities      — per-camera capability declarations
-  /config/thresholds        — runtime thresholds
-  /config/models            — detector + tracker config
-  /config/cameras/{id}      — full camera config
+  /health, /                  — liveness & basic info
+  /config                     — config summary + version stamps
+  /config/capabilities        — per-camera capability declarations
+  /config/thresholds          — runtime thresholds
+  /config/models              — detector + tracker config
+  /config/cameras/{id}        — full camera config
 
-  /metrics, /Metrics        — headline business metrics (footfall, conversion, etc.)
-  /metrics/zones            — per-zone visit counts
-  /funnel                   — visitor funnel: entered -> engaged -> high_intent -> converted
+  /metrics, /Metrics          — headline business metrics
+  /metrics/zones              — per-zone visit counts
+  /funnel                     — visitor funnel
+  /anomalies                  — flagged anomalies with explanations
+
+  /internal/db                — DB health summary
+  /internal/pipeline_status   — pipeline status
+  /internal/rebuild_derived   — re-run sessionizer + sales loader + anomalies
 
 Design principles:
-  - API comes up immediately (before pipeline finishes)
-  - Every response includes pipeline_status and data_quality flags
-  - When a metric cannot be computed (no calibration), it returns null
-    with an explicit reason — never silently zero.
+  - API comes up immediately
+  - Every response includes pipeline_status and data_quality flags where relevant
+  - Metrics that can't be computed return null (never silently 0)
 """
 from datetime import datetime, timezone
 from typing import Optional
 
+import yaml
 from fastapi import FastAPI, HTTPException
 
 from config_loader import SystemConfig, load_system_config, ConfigLoadError
@@ -35,12 +40,15 @@ from shared.metrics import (
     compute_funnel,
     get_pipeline_status,
 )
+from shared.sessionizer import build_sessions, get_sessions_summary
+from shared.sales_loader import load_sales_csv, get_sales_summary
+from shared.anomalies import rebuild_anomalies, get_anomalies
 
 
 app = FastAPI(
     title="Purplle Store Intelligence API",
     description="Real-time store analytics from CCTV footage",
-    version="0.4.0",
+    version="0.5.0",
 )
 
 
@@ -48,6 +56,7 @@ class AppState:
     config: Optional[SystemConfig] = None
     config_error: Optional[str] = None
     started_at: datetime = datetime.now(timezone.utc)
+    last_rebuild_at: Optional[str] = None
 
 
 state = AppState()
@@ -57,10 +66,27 @@ state = AppState()
 def load_configs():
     try:
         state.config = load_system_config("/app/configs")
-        print(
-            "[startup] Loaded configs. Version stamp: "
-            + str(state.config.version_stamp())
-        )
+        print("[startup] Loaded configs. Version stamp: " + str(state.config.version_stamp()))
+
+        # Auto-rebuild derived data on startup if events exist.
+        # This means the API has fresh sessions/sales/anomalies as soon as
+        # a reviewer hits /metrics, even if pipeline ran a while ago.
+        try:
+            conn = connect(DEFAULT_DB_PATH)
+            try:
+                ev = conn.execute("SELECT COUNT(*) AS n FROM events").fetchone()
+                if ev and ev["n"] > 0:
+                    print("[startup] Found " + str(ev["n"]) + " events. "
+                          "Rebuilding derived tables (sessions, sales, anomalies)...")
+                    _rebuild_all(conn)
+                    state.last_rebuild_at = datetime.now(timezone.utc).isoformat()
+                    print("[startup] Derived rebuild complete.")
+                else:
+                    print("[startup] No events yet. Pipeline must run first.")
+            finally:
+                conn.close()
+        except Exception as e:
+            print("[startup] Warning: derived rebuild failed: " + str(e))
     except ConfigLoadError as e:
         state.config = None
         state.config_error = str(e)
@@ -68,8 +94,27 @@ def load_configs():
 
 
 def _db():
-    """Open a fresh DB connection per request (cheap; SQLite WAL handles it)."""
     return connect(DEFAULT_DB_PATH)
+
+
+def _rebuild_all(conn):
+    """Re-run the derived pipeline: sessions -> sales -> anomalies."""
+    if state.config is None:
+        raise RuntimeError("Config not loaded; cannot rebuild derived data.")
+
+    build_sessions(
+        conn,
+        session_close_seconds=state.config.thresholds.sessions.session_close_seconds,
+    )
+    s = state.config.store_profile.sales
+    load_sales_csv(conn, s.csv_path, s.columns, s.date_format, s.time_format)
+    rebuild_anomalies(
+        conn,
+        footfall_z=state.config.thresholds.anomalies.footfall_zscore_threshold,
+        conversion_min_footfall=state.config.thresholds.anomalies.min_hourly_footfall_for_conversion,
+        conversion_drop_pct=state.config.thresholds.anomalies.conversion_drop_pct,
+        long_dwell_seconds=state.config.thresholds.anomalies.long_dwell_no_zones_seconds,
+    )
 
 
 # -----------------------------------------------------------------------------
@@ -85,6 +130,7 @@ def health():
         "uptime_seconds": (datetime.now(timezone.utc) - state.started_at).total_seconds(),
         "config_status": "loaded" if state.config else "failed",
         "config_error": state.config_error,
+        "last_derived_rebuild_at": state.last_rebuild_at,
     }
 
 
@@ -101,7 +147,10 @@ def root():
             "metrics_capital_M": "/Metrics",
             "zones": "/metrics/zones",
             "funnel": "/funnel",
+            "anomalies": "/anomalies",
             "db_health": "/internal/db",
+            "pipeline_status": "/internal/pipeline_status",
+            "rebuild_derived": "/internal/rebuild_derived",
         },
     }
 
@@ -185,7 +234,6 @@ def get_camera(camera_id: str):
 
 @app.get("/metrics")
 def get_metrics():
-    """Headline business metrics."""
     conn = _db()
     try:
         return compute_top_level_metrics(conn)
@@ -193,7 +241,6 @@ def get_metrics():
         conn.close()
 
 
-# The evaluation framework PDF capitalises the endpoint as /Metrics — support both
 @app.get("/Metrics")
 def get_metrics_capital():
     return get_metrics()
@@ -223,6 +270,21 @@ def get_funnel():
         conn.close()
 
 
+@app.get("/anomalies")
+def list_anomalies(limit: int = 50):
+    conn = _db()
+    try:
+        items = get_anomalies(conn, limit=limit)
+        return {
+            "anomalies": items,
+            "count": len(items),
+            "last_rebuild_at": state.last_rebuild_at,
+            "pipeline_status": get_pipeline_status(conn),
+        }
+    finally:
+        conn.close()
+
+
 # -----------------------------------------------------------------------------
 # Internal / observability
 # -----------------------------------------------------------------------------
@@ -237,5 +299,26 @@ def get_pipeline_status_endpoint():
     conn = _db()
     try:
         return get_pipeline_status(conn)
+    finally:
+        conn.close()
+
+
+@app.post("/internal/rebuild_derived")
+def rebuild_derived_endpoint():
+    """Re-run sessionizer + sales loader + anomalies. Idempotent."""
+    if state.config is None:
+        raise HTTPException(status_code=503, detail="config not loaded")
+    conn = _db()
+    try:
+        _rebuild_all(conn)
+        state.last_rebuild_at = datetime.now(timezone.utc).isoformat()
+        # Return a small summary
+        return {
+            "status": "ok",
+            "rebuilt_at": state.last_rebuild_at,
+            "sessions_summary": get_sessions_summary(conn),
+            "sales_summary": get_sales_summary(conn),
+            "anomalies_count": len(get_anomalies(conn, limit=1000)),
+        }
     finally:
         conn.close()
