@@ -2,7 +2,8 @@
 Purplle Store Intelligence — API service.
 
 Endpoints:
-  /health, /                  — liveness & basic info
+  /                           — dashboard (static HTML)
+  /health                     — liveness & basic info
   /config                     — config summary + version stamps
   /config/capabilities        — per-camera capability declarations
   /config/thresholds          — runtime thresholds
@@ -24,10 +25,11 @@ Design principles:
   - Metrics that can't be computed return null (never silently 0)
 """
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Optional
 
-import yaml
 from fastapi import FastAPI, HTTPException
+from fastapi.responses import FileResponse, JSONResponse
 
 from config_loader import SystemConfig, load_system_config, ConfigLoadError
 
@@ -48,8 +50,11 @@ from shared.anomalies import rebuild_anomalies, get_anomalies
 app = FastAPI(
     title="Purplle Store Intelligence API",
     description="Real-time store analytics from CCTV footage",
-    version="0.5.0",
+    version="0.6.0",
 )
+
+
+STATIC_DIR = Path(__file__).parent / "static"
 
 
 class AppState:
@@ -68,9 +73,6 @@ def load_configs():
         state.config = load_system_config("/app/configs")
         print("[startup] Loaded configs. Version stamp: " + str(state.config.version_stamp()))
 
-        # Auto-rebuild derived data on startup if events exist.
-        # This means the API has fresh sessions/sales/anomalies as soon as
-        # a reviewer hits /metrics, even if pipeline ran a while ago.
         try:
             conn = connect(DEFAULT_DB_PATH)
             try:
@@ -98,10 +100,8 @@ def _db():
 
 
 def _rebuild_all(conn):
-    """Re-run the derived pipeline: sessions -> sales -> anomalies."""
     if state.config is None:
         raise RuntimeError("Config not loaded; cannot rebuild derived data.")
-
     build_sessions(
         conn,
         session_close_seconds=state.config.thresholds.sessions.session_close_seconds,
@@ -118,25 +118,16 @@ def _rebuild_all(conn):
 
 
 # -----------------------------------------------------------------------------
-# Liveness & meta
+# Dashboard at /
 # -----------------------------------------------------------------------------
-
-@app.get("/health")
-def health():
-    return {
-        "status": "ok",
-        "service": "purplle-store-intelligence-api",
-        "timestamp": datetime.now(timezone.utc).isoformat(),
-        "uptime_seconds": (datetime.now(timezone.utc) - state.started_at).total_seconds(),
-        "config_status": "loaded" if state.config else "failed",
-        "config_error": state.config_error,
-        "last_derived_rebuild_at": state.last_rebuild_at,
-    }
-
 
 @app.get("/")
 def root():
-    return {
+    index_path = STATIC_DIR / "index.html"
+    if index_path.exists():
+        return FileResponse(index_path)
+    # Fallback if dashboard wasn't shipped — keep API discoverable
+    return JSONResponse({
         "message": "Purplle Store Intelligence API",
         "docs": "/docs",
         "endpoints": {
@@ -152,6 +143,23 @@ def root():
             "pipeline_status": "/internal/pipeline_status",
             "rebuild_derived": "/internal/rebuild_derived",
         },
+    })
+
+
+# -----------------------------------------------------------------------------
+# Liveness
+# -----------------------------------------------------------------------------
+
+@app.get("/health")
+def health():
+    return {
+        "status": "ok",
+        "service": "purplle-store-intelligence-api",
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "uptime_seconds": (datetime.now(timezone.utc) - state.started_at).total_seconds(),
+        "config_status": "loaded" if state.config else "failed",
+        "config_error": state.config_error,
+        "last_derived_rebuild_at": state.last_rebuild_at,
     }
 
 
@@ -305,14 +313,12 @@ def get_pipeline_status_endpoint():
 
 @app.post("/internal/rebuild_derived")
 def rebuild_derived_endpoint():
-    """Re-run sessionizer + sales loader + anomalies. Idempotent."""
     if state.config is None:
         raise HTTPException(status_code=503, detail="config not loaded")
     conn = _db()
     try:
         _rebuild_all(conn)
         state.last_rebuild_at = datetime.now(timezone.utc).isoformat()
-        # Return a small summary
         return {
             "status": "ok",
             "rebuilt_at": state.last_rebuild_at,

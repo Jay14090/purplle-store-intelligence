@@ -1,0 +1,609 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Purplle Store Intelligence — Dashboard</title>
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.0/dist/chart.umd.min.js"></script>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #0f1115;
+    color: #e6e8ec;
+    padding: 20px;
+    min-height: 100vh;
+  }
+  header {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-bottom: 24px;
+    padding-bottom: 16px;
+    border-bottom: 1px solid #232733;
+  }
+  header h1 {
+    font-size: 22px;
+    font-weight: 600;
+    letter-spacing: -0.3px;
+  }
+  header h1 .pill {
+    background: #6d3aff;
+    color: #fff;
+    padding: 2px 8px;
+    border-radius: 4px;
+    font-size: 11px;
+    margin-left: 8px;
+    vertical-align: middle;
+    font-weight: 500;
+  }
+  .status-bar {
+    display: flex;
+    gap: 12px;
+    align-items: center;
+    font-size: 13px;
+    color: #9ba3b4;
+  }
+  .status-dot {
+    width: 8px; height: 8px;
+    border-radius: 50%;
+    background: #6b7280;
+    display: inline-block;
+    margin-right: 6px;
+  }
+  .status-dot.ok { background: #22c55e; }
+  .status-dot.warning { background: #f59e0b; }
+  .status-dot.error { background: #ef4444; }
+
+  .dq-banner {
+    background: #161a23;
+    border: 1px solid #232733;
+    border-radius: 8px;
+    padding: 12px 16px;
+    margin-bottom: 20px;
+    font-size: 13px;
+    display: flex;
+    flex-wrap: wrap;
+    gap: 16px;
+    color: #9ba3b4;
+  }
+  .dq-banner strong { color: #e6e8ec; font-weight: 600; }
+  .dq-banner .dq-item {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .check { color: #22c55e; }
+  .x { color: #6b7280; }
+
+  .kpi-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  .kpi-card {
+    background: #161a23;
+    border: 1px solid #232733;
+    border-radius: 10px;
+    padding: 18px 20px;
+  }
+  .kpi-label {
+    font-size: 12px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+    color: #9ba3b4;
+    margin-bottom: 8px;
+  }
+  .kpi-value {
+    font-size: 30px;
+    font-weight: 600;
+    color: #e6e8ec;
+    line-height: 1;
+    margin-bottom: 4px;
+  }
+  .kpi-value.null {
+    color: #6b7280;
+    font-size: 20px;
+    font-weight: 400;
+    font-style: italic;
+  }
+  .kpi-sub {
+    font-size: 12px;
+    color: #9ba3b4;
+  }
+
+  .charts-grid {
+    display: grid;
+    grid-template-columns: 2fr 1fr;
+    gap: 16px;
+    margin-bottom: 24px;
+  }
+  @media (max-width: 900px) {
+    .charts-grid { grid-template-columns: 1fr; }
+  }
+  .chart-card {
+    background: #161a23;
+    border: 1px solid #232733;
+    border-radius: 10px;
+    padding: 18px;
+  }
+  .chart-card h3 {
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 4px;
+    color: #e6e8ec;
+  }
+  .chart-card .chart-sub {
+    font-size: 12px;
+    color: #9ba3b4;
+    margin-bottom: 16px;
+  }
+  .chart-wrap {
+    position: relative;
+    height: 260px;
+  }
+
+  .lower-grid {
+    display: grid;
+    grid-template-columns: 1fr 1fr;
+    gap: 16px;
+  }
+  @media (max-width: 900px) {
+    .lower-grid { grid-template-columns: 1fr; }
+  }
+
+  .anomaly-list {
+    max-height: 360px;
+    overflow-y: auto;
+  }
+  .anomaly-list::-webkit-scrollbar { width: 6px; }
+  .anomaly-list::-webkit-scrollbar-thumb { background: #2d3344; border-radius: 3px; }
+  .anomaly-item {
+    padding: 12px;
+    border-radius: 6px;
+    background: #1c2030;
+    margin-bottom: 8px;
+    border-left: 3px solid #6b7280;
+    font-size: 13px;
+  }
+  .anomaly-item.info { border-left-color: #3b82f6; }
+  .anomaly-item.warning { border-left-color: #f59e0b; }
+  .anomaly-item.critical { border-left-color: #ef4444; }
+  .anomaly-meta {
+    display: flex;
+    justify-content: space-between;
+    margin-bottom: 6px;
+    color: #9ba3b4;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .anomaly-reason {
+    color: #cdd1da;
+    line-height: 1.4;
+  }
+  .empty-state {
+    text-align: center;
+    padding: 30px 20px;
+    color: #6b7280;
+    font-size: 13px;
+    font-style: italic;
+  }
+
+  .cam-summary-table {
+    width: 100%;
+    border-collapse: collapse;
+    font-size: 12px;
+  }
+  .cam-summary-table th, .cam-summary-table td {
+    text-align: left;
+    padding: 8px 6px;
+    border-bottom: 1px solid #232733;
+  }
+  .cam-summary-table th {
+    color: #9ba3b4;
+    font-weight: 500;
+    font-size: 11px;
+    text-transform: uppercase;
+    letter-spacing: 0.5px;
+  }
+  .cam-summary-table td.num { text-align: right; font-variant-numeric: tabular-nums; }
+  .cam-summary-table .null-cell { color: #6b7280; font-style: italic; }
+
+  footer {
+    margin-top: 30px;
+    padding-top: 20px;
+    border-top: 1px solid #232733;
+    color: #6b7280;
+    font-size: 12px;
+    display: flex;
+    justify-content: space-between;
+  }
+  footer a { color: #9ba3b4; text-decoration: none; }
+  footer a:hover { color: #e6e8ec; }
+
+  .loading { text-align: center; padding: 60px; color: #9ba3b4; }
+</style>
+</head>
+<body>
+
+<header>
+  <h1>Purplle Store Intelligence <span class="pill">v0.5</span></h1>
+  <div class="status-bar">
+    <span><span id="pipelineDot" class="status-dot"></span><span id="pipelineStatus">loading...</span></span>
+    <span id="freshnessText"></span>
+    <a href="/docs" target="_blank" style="color: #9ba3b4; text-decoration: none;">/docs ↗</a>
+  </div>
+</header>
+
+<div id="dqBanner" class="dq-banner">loading data quality...</div>
+
+<div id="content" class="loading">Loading metrics...</div>
+
+<template id="contentTemplate">
+  <div class="kpi-grid">
+    <div class="kpi-card">
+      <div class="kpi-label">Footfall</div>
+      <div id="kpiFootfall" class="kpi-value">—</div>
+      <div id="kpiFootfallSub" class="kpi-sub"></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Conversion</div>
+      <div id="kpiConversion" class="kpi-value">—</div>
+      <div id="kpiConversionSub" class="kpi-sub"></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Avg Dwell</div>
+      <div id="kpiDwell" class="kpi-value">—</div>
+      <div class="kpi-sub">per visitor session</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Peak Hour</div>
+      <div id="kpiPeakHour" class="kpi-value">—</div>
+      <div id="kpiPeakSub" class="kpi-sub"></div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Unique Tracks</div>
+      <div id="kpiTracks" class="kpi-value">—</div>
+      <div class="kpi-sub">across all cameras</div>
+    </div>
+    <div class="kpi-card">
+      <div class="kpi-label">Detections</div>
+      <div id="kpiDetections" class="kpi-value">—</div>
+      <div id="kpiDetectionsSub" class="kpi-sub"></div>
+    </div>
+  </div>
+
+  <div class="charts-grid">
+    <div class="chart-card">
+      <h3>Hourly footfall</h3>
+      <div class="chart-sub">entries per hour, from cameras with entry counting calibrated</div>
+      <div class="chart-wrap"><canvas id="footfallChart"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h3>Visitor funnel</h3>
+      <div class="chart-sub">entered → engaged → high intent → converted</div>
+      <div class="chart-wrap"><canvas id="funnelChart"></canvas></div>
+    </div>
+  </div>
+
+  <div class="lower-grid">
+    <div class="chart-card">
+      <h3>Zone visits</h3>
+      <div class="chart-sub">most-visited zones across all calibrated cameras</div>
+      <div class="chart-wrap"><canvas id="zonesChart"></canvas></div>
+    </div>
+    <div class="chart-card">
+      <h3>Anomalies <span id="anomalyCount" style="color: #9ba3b4; font-weight: 400; font-size: 12px;"></span></h3>
+      <div class="chart-sub">flagged with interpretable reasons</div>
+      <div id="anomalyList" class="anomaly-list"></div>
+    </div>
+  </div>
+
+  <div class="chart-card" style="margin-top: 16px;">
+    <h3>Per-camera summary</h3>
+    <div class="chart-sub">every camera always emits these — even uncalibrated ones</div>
+    <div style="overflow-x: auto;">
+      <table class="cam-summary-table">
+        <thead>
+          <tr>
+            <th>Camera</th>
+            <th>Role</th>
+            <th class="num">Frames</th>
+            <th class="num">Detections</th>
+            <th class="num">Tracks</th>
+            <th class="num">Entries</th>
+            <th class="num">Zone events</th>
+            <th>Capabilities</th>
+          </tr>
+        </thead>
+        <tbody id="camTable"></tbody>
+      </table>
+    </div>
+  </div>
+</template>
+
+<footer>
+  <span>Pipeline = batch • API auto-rebuilds derived tables on startup • SQLite WAL</span>
+  <span><a href="/docs">/docs</a> · <a href="/metrics">/metrics</a> · <a href="/anomalies">/anomalies</a> · <a href="/config/capabilities">/config/capabilities</a></span>
+</footer>
+
+<script>
+async function fetchJSON(url) {
+  const r = await fetch(url);
+  if (!r.ok) throw new Error(url + " returned " + r.status);
+  return await r.json();
+}
+
+function fmtNum(n) {
+  if (n === null || n === undefined) return null;
+  if (typeof n !== 'number') return n;
+  if (n >= 10000) return (n / 1000).toFixed(1) + "k";
+  return Math.round(n).toLocaleString();
+}
+
+function fmtPct(n) {
+  if (n === null || n === undefined) return null;
+  return (n * 100).toFixed(1) + "%";
+}
+
+function fmtSeconds(n) {
+  if (n === null || n === undefined) return null;
+  if (n < 60) return n.toFixed(1) + "s";
+  return (n / 60).toFixed(1) + "m";
+}
+
+function fmtHour(h) {
+  if (!h) return "—";
+  // "2026-04-10T20:00" → "Apr 10, 8 PM"
+  const d = new Date(h + ":00");
+  const opts = { month: 'short', day: 'numeric', hour: 'numeric' };
+  return d.toLocaleString('en-US', opts);
+}
+
+function fmtFreshness(secs) {
+  if (secs === null || secs === undefined) return "no data yet";
+  if (secs < 60) return Math.round(secs) + "s ago";
+  if (secs < 3600) return Math.round(secs / 60) + "m ago";
+  return (secs / 3600).toFixed(1) + "h ago";
+}
+
+function setKPI(id, value, fallback) {
+  const el = document.getElementById(id);
+  if (value === null || value === undefined) {
+    el.textContent = fallback || "not available";
+    el.classList.add('null');
+  } else {
+    el.textContent = value;
+    el.classList.remove('null');
+  }
+}
+
+function renderDataQualityBanner(dq) {
+  const banner = document.getElementById('dqBanner');
+  if (!dq) {
+    banner.innerHTML = '<em style="color:#6b7280">data quality info not yet available</em>';
+    return;
+  }
+  const items = [
+    ['Entry counting', dq.footfall_measurement_available, dq.cameras_calibrated_for_entry_counting || []],
+    ['Zone tracking', dq.zone_analytics_available, dq.cameras_calibrated_for_zone_tracking || []],
+    ['Transactions',  dq.transaction_correlation_available, dq.cameras_calibrated_for_transaction_correlation || []],
+  ];
+  banner.innerHTML = items.map(([label, on, cams]) => {
+    const icon = on ? '<span class="check">●</span>' : '<span class="x">○</span>';
+    const camList = cams.length ? cams.join(', ') : 'none';
+    return '<div class="dq-item">' + icon + ' <strong>' + label + ':</strong> ' + camList + '</div>';
+  }).join('');
+}
+
+function renderStatus(pipelineStatus) {
+  const dot = document.getElementById('pipelineDot');
+  const txt = document.getElementById('pipelineStatus');
+  const fresh = document.getElementById('freshnessText');
+  if (!pipelineStatus || pipelineStatus.status === 'no_data') {
+    dot.className = 'status-dot warning';
+    txt.textContent = 'no data — run the pipeline';
+    fresh.textContent = '';
+    return;
+  }
+  dot.className = 'status-dot ok';
+  txt.textContent = 'pipeline ok · ' + (Object.keys(pipelineStatus.per_camera || {}).length) + ' cameras';
+  fresh.textContent = 'last updated ' + fmtFreshness(pipelineStatus.data_freshness_seconds);
+}
+
+function renderFootfallChart(footfall) {
+  const ctx = document.getElementById('footfallChart').getContext('2d');
+  if (!footfall || !footfall.hourly_breakdown || footfall.hourly_breakdown.length === 0) {
+    ctx.font = '14px sans-serif';
+    ctx.fillStyle = '#6b7280';
+    ctx.textAlign = 'center';
+    ctx.fillText('no entry-counting data available', ctx.canvas.width / 2, ctx.canvas.height / 2);
+    return;
+  }
+  const labels = footfall.hourly_breakdown.map(h => fmtHour(h.hour));
+  const data = footfall.hourly_breakdown.map(h => h.entries);
+  new Chart(ctx, {
+    type: 'bar',
+    data: { labels, datasets: [{ label: 'Entries', data, backgroundColor: '#6d3aff' }] },
+    options: chartOpts(false)
+  });
+}
+
+function renderFunnelChart(funnel) {
+  const ctx = document.getElementById('funnelChart').getContext('2d');
+  if (!funnel || !funnel.funnel) {
+    ctx.font = '14px sans-serif';
+    ctx.fillStyle = '#6b7280';
+    ctx.textAlign = 'center';
+    ctx.fillText('funnel not available', ctx.canvas.width / 2, ctx.canvas.height / 2);
+    return;
+  }
+  const labels = funnel.funnel.map(s => s.stage);
+  const data = funnel.funnel.map(s => s.count);
+  const colors = ['#6d3aff', '#8b5cf6', '#a78bfa', '#c4b5fd'];
+  new Chart(ctx, {
+    type: 'bar',
+    data: { labels, datasets: [{ label: 'Count', data, backgroundColor: colors }] },
+    options: chartOpts(false)
+  });
+}
+
+function renderZonesChart(zones) {
+  const ctx = document.getElementById('zonesChart').getContext('2d');
+  if (!zones || !zones.zones || zones.zones.length === 0) {
+    ctx.font = '14px sans-serif';
+    ctx.fillStyle = '#6b7280';
+    ctx.textAlign = 'center';
+    ctx.fillText('no zone data', ctx.canvas.width / 2, ctx.canvas.height / 2);
+    return;
+  }
+  const top = zones.zones.slice(0, 10);
+  const labels = top.map(z => z.zone_id + ' (' + z.camera_id + ')');
+  const data = top.map(z => z.visits);
+  new Chart(ctx, {
+    type: 'bar',
+    data: { labels, datasets: [{ label: 'Visits', data, backgroundColor: '#22d3ee' }] },
+    options: chartOpts(true)
+  });
+}
+
+function chartOpts(horizontal) {
+  return {
+    indexAxis: horizontal ? 'y' : 'x',
+    responsive: true,
+    maintainAspectRatio: false,
+    plugins: { legend: { display: false } },
+    scales: {
+      x: {
+        ticks: { color: '#9ba3b4', font: { size: 11 } },
+        grid: { color: '#232733' }
+      },
+      y: {
+        ticks: { color: '#9ba3b4', font: { size: 11 } },
+        grid: { color: '#232733' },
+        beginAtZero: true
+      }
+    }
+  };
+}
+
+function renderAnomalies(anomalies) {
+  const el = document.getElementById('anomalyList');
+  const countEl = document.getElementById('anomalyCount');
+  const items = (anomalies && anomalies.anomalies) || [];
+  countEl.textContent = '· ' + items.length + ' flagged';
+  if (items.length === 0) {
+    el.innerHTML = '<div class="empty-state">No anomalies detected.<br>System stays silent on small samples to avoid false positives.</div>';
+    return;
+  }
+  el.innerHTML = items.map(a => {
+    const sev = a.severity || 'info';
+    return '<div class="anomaly-item ' + sev + '">' +
+      '<div class="anomaly-meta">' +
+        '<span>' + a.anomaly_type + ' · ' + sev + '</span>' +
+        '<span>' + (a.hour || '') + '</span>' +
+      '</div>' +
+      '<div class="anomaly-reason">' + escapeHtml(a.reason || '') + '</div>' +
+    '</div>';
+  }).join('');
+}
+
+function escapeHtml(s) {
+  const div = document.createElement('div');
+  div.textContent = s;
+  return div.innerHTML;
+}
+
+function renderCamTable(cams) {
+  const tbody = document.getElementById('camTable');
+  if (!cams || cams.length === 0) {
+    tbody.innerHTML = '<tr><td colspan="8" class="empty-state">no camera summaries</td></tr>';
+    return;
+  }
+  const cell = v => (v === null || v === undefined)
+    ? '<td class="num null-cell">n/a</td>'
+    : '<td class="num">' + fmtNum(v) + '</td>';
+  tbody.innerHTML = cams.map(c => {
+    const dq = c.data_quality || {};
+    const caps = [];
+    if (dq.entry_counting_enabled) caps.push('entry');
+    if (dq.zone_tracking_enabled) caps.push('zones');
+    if (dq.transaction_correlation_enabled) caps.push('txn');
+    return '<tr>' +
+      '<td><strong>' + c.camera_id + '</strong></td>' +
+      '<td>' + (c.camera_role || '—') + '</td>' +
+      cell(c.frames_processed) +
+      cell(c.person_detections) +
+      cell(c.unique_tracks) +
+      cell(c.entries_counted) +
+      cell(c.zone_enter_events) +
+      '<td style="color:#9ba3b4;font-size:11px">' + (caps.join(' · ') || '—') + '</td>' +
+    '</tr>';
+  }).join('');
+}
+
+async function load() {
+  try {
+    const [metrics, funnel, zones, anomalies] = await Promise.all([
+      fetchJSON('/metrics'),
+      fetchJSON('/funnel'),
+      fetchJSON('/metrics/zones'),
+      fetchJSON('/anomalies'),
+    ]);
+
+    // Render content scaffold
+    const tpl = document.getElementById('contentTemplate');
+    document.getElementById('content').replaceWith(tpl.content.cloneNode(true));
+
+    // Top status + DQ banner
+    renderStatus(metrics.pipeline_status);
+    renderDataQualityBanner(metrics.data_quality);
+
+    // KPIs
+    const f = metrics.footfall || {};
+    setKPI('kpiFootfall', f.value !== null ? fmtNum(f.value) : null, 'not calibrated');
+    document.getElementById('kpiFootfallSub').textContent =
+      f.value !== null
+        ? 'from ' + (f.source_cameras || []).join(', ')
+        : (f.reason || 'no calibrated camera');
+
+    const c = metrics.conversion || {};
+    setKPI('kpiConversion', c.overall_rate !== null ? fmtPct(c.overall_rate) : null, 'not available');
+    document.getElementById('kpiConversionSub').textContent =
+      c.method ? c.method.replace(/_/g, ' ') : (c.reason || '');
+
+    setKPI('kpiDwell', f.avg_dwell_seconds !== null ? fmtSeconds(f.avg_dwell_seconds) : null, '—');
+
+    setKPI('kpiPeakHour', f.peak_hour ? fmtHour(f.peak_hour) : null, '—');
+    document.getElementById('kpiPeakSub').textContent =
+      f.peak_hour_entries ? f.peak_hour_entries + ' entries that hour' : '';
+
+    const dm = metrics.detection_metrics || {};
+    setKPI('kpiTracks', fmtNum(dm.total_unique_tracks), '—');
+    setKPI('kpiDetections', fmtNum(dm.total_person_detections), '—');
+    document.getElementById('kpiDetectionsSub').textContent =
+      'across ' + (dm.cameras_processed || 0) + ' cameras, ' + fmtNum(dm.total_frames_processed) + ' frames';
+
+    // Charts
+    renderFootfallChart(f);
+    renderFunnelChart(funnel);
+    renderZonesChart(zones);
+
+    // Anomalies + cam table
+    renderAnomalies(anomalies);
+    renderCamTable(metrics.per_camera_summaries || []);
+  } catch (e) {
+    document.getElementById('content').innerHTML =
+      '<div class="empty-state" style="color:#ef4444">' +
+      'Failed to load: ' + escapeHtml(e.message) +
+      '<br><br>The pipeline may not have run yet. Try: <code style="background:#232733;padding:2px 6px;border-radius:3px">docker compose run --rm pipeline</code>' +
+      '</div>';
+  }
+}
+
+load();
+</script>
+</body>
+</html>
