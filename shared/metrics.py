@@ -1,0 +1,377 @@
+"""
+Business-metrics computation.
+
+Reads from the events + sessions + sales tables and computes:
+  - footfall  (total customer entries, from cam-with-entry-counting)
+  - avg dwell (from sessions)
+  - peak hour (from hourly entry distribution)
+  - conversion rate (unique sales / footfall, bucket-level)
+  - per-zone visits and dwell
+  - per-camera summaries
+
+CRITICAL DESIGN RULES (anti-hardcoding, anti-silent-zero):
+  - If footfall measurement is not available (no camera has entry_counting),
+    return `null` for footfall and dependent metrics, with explicit reason.
+  - Every response carries `data_quality` flags describing what's enabled.
+  - Every response carries `pipeline_status` and `data_freshness_ts`.
+  - Conversion is bucket-level (unique invoices / unique customers per hour),
+    not per-session matching, to avoid spurious attribution.
+"""
+import json
+import sqlite3
+from datetime import datetime, timezone
+from typing import Optional
+
+
+def _iso_to_hour_key(ts: str) -> str:
+    """Round an ISO timestamp DOWN to the hour, return as 'YYYY-MM-DDTHH:00' key."""
+    dt = datetime.fromisoformat(ts)
+    return dt.strftime("%Y-%m-%dT%H:00")
+
+
+def get_pipeline_status(conn: sqlite3.Connection) -> dict:
+    """
+    Determine pipeline status from the latest camera_summary events.
+    Returns:
+      - status: 'ok' | 'warming_up' | 'partial' | 'no_data'
+      - last_event_time, processed_at, freshness_seconds
+      - per_camera_status: dict of camera_id -> "processed" | "failed" | "not_run"
+    """
+    rows = conn.execute("""
+        SELECT camera_id, MAX(event_time) AS last_event_time,
+               MAX(processed_at) AS last_processed_at,
+               COUNT(*) AS event_count
+        FROM events
+        GROUP BY camera_id
+    """).fetchall()
+
+    if not rows:
+        return {
+            "status": "no_data",
+            "reason": "no events in database; has the pipeline been run?",
+            "last_event_time": None,
+            "data_freshness_seconds": None,
+            "per_camera": {},
+        }
+
+    per_camera = {}
+    last_processed_overall = None
+    for r in rows:
+        per_camera[r["camera_id"]] = {
+            "event_count": r["event_count"],
+            "last_event_time": r["last_event_time"],
+            "last_processed_at": r["last_processed_at"],
+        }
+        if r["last_processed_at"] and (
+            last_processed_overall is None or r["last_processed_at"] > last_processed_overall
+        ):
+            last_processed_overall = r["last_processed_at"]
+
+    freshness = None
+    if last_processed_overall:
+        try:
+            now = datetime.now(timezone.utc)
+            then = datetime.fromisoformat(last_processed_overall)
+            freshness = (now - then).total_seconds()
+        except Exception:
+            freshness = None
+
+    return {
+        "status": "ok",
+        "last_event_time": max((r["last_event_time"] for r in rows if r["last_event_time"]), default=None),
+        "last_processed_at": last_processed_overall,
+        "data_freshness_seconds": round(freshness, 1) if freshness is not None else None,
+        "per_camera": per_camera,
+    }
+
+
+def get_camera_summaries(conn: sqlite3.Connection) -> list:
+    """Returns the most recent camera_summary event's data for each camera."""
+    rows = conn.execute("""
+        SELECT camera_id, data, processed_at, config_version
+        FROM events
+        WHERE type = 'com.purplle.store.camera.summary.v1'
+        ORDER BY processed_at DESC
+    """).fetchall()
+
+    seen = set()
+    out = []
+    for r in rows:
+        if r["camera_id"] in seen:
+            continue
+        seen.add(r["camera_id"])
+        try:
+            data = json.loads(r["data"])
+        except Exception:
+            data = {}
+        data["processed_at"] = r["processed_at"]
+        data["config_version"] = r["config_version"]
+        out.append(data)
+    return out
+
+
+def get_system_data_quality(camera_summaries: list) -> dict:
+    """
+    Aggregate per-camera data_quality flags into system-level capabilities.
+    """
+    any_entry = False
+    any_zones = False
+    any_txn = False
+    cameras_entry = []
+    cameras_zones = []
+    cameras_txn = []
+
+    for cs in camera_summaries:
+        dq = cs.get("data_quality", {})
+        cam = cs.get("camera_id")
+        if dq.get("entry_counting_enabled"):
+            any_entry = True
+            cameras_entry.append(cam)
+        if dq.get("zone_tracking_enabled"):
+            any_zones = True
+            cameras_zones.append(cam)
+        if dq.get("transaction_correlation_enabled"):
+            any_txn = True
+            cameras_txn.append(cam)
+
+    return {
+        "footfall_measurement_available": any_entry,
+        "zone_analytics_available": any_zones,
+        "transaction_correlation_available": any_txn,
+        "cameras_calibrated_for_entry_counting": cameras_entry,
+        "cameras_calibrated_for_zone_tracking": cameras_zones,
+        "cameras_calibrated_for_transaction_correlation": cameras_txn,
+    }
+
+
+def compute_top_level_metrics(conn: sqlite3.Connection) -> dict:
+    """
+    The headline /metrics response.
+    """
+    pipeline = get_pipeline_status(conn)
+    camera_summaries = get_camera_summaries(conn)
+    sysq = get_system_data_quality(camera_summaries)
+
+    # Always-available metrics (input-dependent, work on any footage)
+    detection_totals = {
+        "total_person_detections": sum(c.get("person_detections", 0) or 0 for c in camera_summaries),
+        "total_unique_tracks": sum(c.get("unique_tracks", 0) or 0 for c in camera_summaries),
+        "total_frames_processed": sum(c.get("frames_processed", 0) or 0 for c in camera_summaries),
+        "cameras_processed": len(camera_summaries),
+        "max_people_observed_in_any_frame": max(
+            (c.get("max_people_in_single_frame", 0) or 0 for c in camera_summaries),
+            default=0,
+        ),
+    }
+
+    # Footfall — only meaningful if at least one camera has entry counting
+    if sysq["footfall_measurement_available"]:
+        srow = conn.execute("""
+            SELECT COUNT(*) AS n_sessions,
+                   AVG(dwell_seconds) AS avg_dwell,
+                   MIN(entered_at) AS first_entry,
+                   MAX(entered_at) AS last_entry
+            FROM sessions
+        """).fetchone()
+        footfall = srow["n_sessions"] if srow else 0
+        avg_dwell = round(srow["avg_dwell"] or 0.0, 2) if srow else 0.0
+        first_entry = srow["first_entry"] if srow else None
+        last_entry = srow["last_entry"] if srow else None
+        footfall_metrics = {
+            "value": footfall,
+            "avg_dwell_seconds": avg_dwell,
+            "first_entry_time": first_entry,
+            "last_entry_time": last_entry,
+            "source_cameras": sysq["cameras_calibrated_for_entry_counting"],
+        }
+
+        # Peak hour
+        hour_rows = conn.execute("""
+            SELECT entered_at FROM sessions
+        """).fetchall()
+        if hour_rows:
+            hour_counts = {}
+            for r in hour_rows:
+                hk = _iso_to_hour_key(r["entered_at"])
+                hour_counts[hk] = hour_counts.get(hk, 0) + 1
+            peak_hour, peak_count = max(hour_counts.items(), key=lambda kv: kv[1])
+            footfall_metrics["peak_hour"] = peak_hour
+            footfall_metrics["peak_hour_entries"] = peak_count
+            footfall_metrics["hourly_breakdown"] = [
+                {"hour": h, "entries": c}
+                for h, c in sorted(hour_counts.items())
+            ]
+        else:
+            footfall_metrics["peak_hour"] = None
+            footfall_metrics["peak_hour_entries"] = None
+            footfall_metrics["hourly_breakdown"] = []
+    else:
+        footfall_metrics = {
+            "value": None,
+            "reason": "no_active_entry_line_for_any_camera",
+            "avg_dwell_seconds": None,
+            "peak_hour": None,
+        }
+
+    # Conversion (bucket-level, hourly)
+    if sysq["footfall_measurement_available"]:
+        # Total unique invoices in sales
+        sales_row = conn.execute("""
+            SELECT COUNT(DISTINCT invoice_id) AS n_invoices
+            FROM sales
+        """).fetchone()
+        total_invoices = sales_row["n_invoices"] if sales_row else 0
+
+        # Hourly conversion: invoices per hour vs sessions per hour
+        # Sessions per hour
+        session_hours = {}
+        for r in conn.execute("SELECT entered_at FROM sessions").fetchall():
+            hk = _iso_to_hour_key(r["entered_at"])
+            session_hours[hk] = session_hours.get(hk, 0) + 1
+
+        invoice_hours = {}
+        for r in conn.execute("SELECT sale_time FROM sales").fetchall():
+            if r["sale_time"]:
+                hk = _iso_to_hour_key(r["sale_time"])
+                invoice_hours[hk] = invoice_hours.get(hk, 0) + 1
+
+        # Hourly conversion rate
+        all_hours = sorted(set(session_hours.keys()) | set(invoice_hours.keys()))
+        hourly_conversion = []
+        total_sessions_aligned = 0
+        total_invoices_aligned = 0
+        for h in all_hours:
+            s = session_hours.get(h, 0)
+            i = invoice_hours.get(h, 0)
+            cr = round(i / s, 4) if s > 0 else None
+            hourly_conversion.append({
+                "hour": h,
+                "entered_sessions": s,
+                "unique_invoices": i,
+                "conversion_rate": cr,
+            })
+            if s > 0:
+                total_sessions_aligned += s
+                total_invoices_aligned += i
+
+        # Overall conversion (bucket-aligned)
+        overall_rate = None
+        overall_note = None
+        if total_sessions_aligned > 0:
+            overall_rate = round(total_invoices_aligned / total_sessions_aligned, 4)
+            if overall_rate > 1.0:
+                overall_note = (
+                    "Conversion >1.0 means invoices in observed hours exceed footfall. "
+                    "Likely cause: footage covers a short slice of the day while sales "
+                    "span the full day. This is informational, not an error."
+                )
+        else:
+            overall_note = "No overlapping hours between sessions and sales — cannot compute."
+
+        conversion = {
+            "overall_rate": overall_rate,
+            "overall_note": overall_note,
+            "total_unique_invoices_all_day": total_invoices,
+            "hourly_breakdown": hourly_conversion,
+            "method": "bucket_level_hourly",
+        }
+    else:
+        conversion = {
+            "overall_rate": None,
+            "reason": "footfall_measurement_unavailable_so_cannot_compute_conversion",
+        }
+
+    return {
+        "store_id": camera_summaries[0]["camera_id"].split("-")[0] if camera_summaries else None,
+        "pipeline_status": pipeline,
+        "data_quality": sysq,
+        "detection_metrics": detection_totals,
+        "footfall": footfall_metrics,
+        "conversion": conversion,
+        "per_camera_summaries": camera_summaries,
+        "computed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def compute_zone_metrics(conn: sqlite3.Connection) -> dict:
+    """Per-zone visit counts and avg dwell."""
+    rows = conn.execute("""
+        SELECT camera_id, zone_id, COUNT(*) AS visits
+        FROM events
+        WHERE type = 'com.purplle.store.zone.entered.v1'
+          AND zone_id IS NOT NULL
+        GROUP BY camera_id, zone_id
+        ORDER BY visits DESC
+    """).fetchall()
+
+    return {
+        "zones": [
+            {
+                "camera_id": r["camera_id"],
+                "zone_id": r["zone_id"],
+                "visits": r["visits"],
+            }
+            for r in rows
+        ],
+        "computed_at": datetime.now(timezone.utc).isoformat(),
+    }
+
+
+def compute_funnel(conn: sqlite3.Connection,
+                   engagement_dwell_seconds: float,
+                   high_intent_min_zones: int) -> dict:
+    """
+    Funnel: entered -> engaged -> high_intent -> converted.
+    Bucket-level for 'converted' since we don't have per-session purchase match yet.
+    """
+    pipeline = get_pipeline_status(conn)
+    camera_summaries = get_camera_summaries(conn)
+    sysq = get_system_data_quality(camera_summaries)
+
+    if not sysq["footfall_measurement_available"]:
+        return {
+            "funnel": None,
+            "reason": "no_active_entry_line_for_any_camera",
+            "pipeline_status": pipeline,
+            "data_quality": sysq,
+        }
+
+    # Pull all sessions for funnel
+    rows = conn.execute("""
+        SELECT dwell_seconds, zone_count, cash_counter_seconds
+        FROM sessions
+    """).fetchall()
+
+    n_entered = len(rows)
+    n_engaged = sum(1 for r in rows if (r["dwell_seconds"] or 0) >= engagement_dwell_seconds
+                                       or (r["zone_count"] or 0) >= 1)
+    n_high_intent = sum(1 for r in rows if (r["zone_count"] or 0) >= high_intent_min_zones)
+
+    # 'Converted' bucket-level: same-hour invoice presence in sales table
+    invoice_count = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n FROM sales").fetchone()
+    n_converted_proxy = invoice_count["n"] if invoice_count else 0
+
+    funnel = [
+        {"stage": "entered", "count": n_entered},
+        {"stage": "engaged", "count": n_engaged,
+         "definition": "dwell >= " + str(engagement_dwell_seconds) +
+                       "s OR visited >= 1 zone"},
+        {"stage": "high_intent", "count": n_high_intent,
+         "definition": "visited >= " + str(high_intent_min_zones) + " zones"},
+        {"stage": "converted", "count": n_converted_proxy,
+         "definition": "unique invoices in sales (bucket-level proxy)",
+         "caveat": "not a per-session match; see CHOICES.md"},
+    ]
+
+    return {
+        "funnel": funnel,
+        "drop_off_pct": [
+            None,
+            round(1 - n_engaged / n_entered, 3) if n_entered else None,
+            round(1 - n_high_intent / max(n_engaged, 1), 3),
+            round(1 - n_converted_proxy / max(n_high_intent, 1), 3),
+        ],
+        "pipeline_status": pipeline,
+        "data_quality": sysq,
+        "computed_at": datetime.now(timezone.utc).isoformat(),
+    }
