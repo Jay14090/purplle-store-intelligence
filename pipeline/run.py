@@ -1,19 +1,14 @@
 """
-Main pipeline runner.
+Main pipeline runner — capabilities-aware.
 
-For each camera listed in store_profile.yaml (in processing_order):
-  1. Open the video
-  2. Run YOLO + ByteTrack frame by frame (subsampled)
-  3. For each tracked person:
-       a. Compute footpoint
-       b. Run line-crossing detector → emit entered/exited events
-       c. Run zone lookup → emit zone_entered / zone_exited events
-  4. Write everything to SQLite as CloudEvents-shaped rows
-  5. Print progress and a per-camera summary
+For each camera in the store profile:
+  1. Always: run detection + tracking, collect summary statistics
+  2. If entry_counting capability is enabled: run line-crossing detector
+  3. If zone_tracking capability is enabled: emit zone enter/exit events
+  4. Always: emit a camera_summary event at the end
 
-This is an offline-batch pipeline: it reads pre-recorded video and writes
-to the same DB the API reads from. The API is independent and serves
-queries immediately even while this runs.
+This design ensures the system produces input-dependent output for EVERY
+camera, even cameras that aren't calibrated for geometry-based analytics.
 """
 import sys
 import os
@@ -30,22 +25,20 @@ from ultralytics import YOLO
 from shared.database import connect, initialize_schema, health_summary, DEFAULT_DB_PATH
 from shared.events import (
     make_event, insert_event,
-    EVENT_PERSON_DETECTED, EVENT_PERSON_ENTERED, EVENT_PERSON_EXITED,
-    EVENT_ZONE_ENTERED, EVENT_ZONE_EXITED, EVENT_PIPELINE_STATUS,
+    EVENT_PERSON_ENTERED, EVENT_PERSON_EXITED,
+    EVENT_ZONE_ENTERED, EVENT_ZONE_EXITED,
+    EVENT_CAMERA_SUMMARY,
 )
 from shared.line_crossing import LineCrossingDetector
 from shared.zones import find_zone
 
 
 CONFIGS_DIR = Path("/app/configs")
-VIDEO_BASE = "/app/data"
 
-# Anchor: events stream at "wall-clock" derived from video timestamp.
-# We pin every video's "start time" to the timestamp baked into the CCTV
-# clips (10 April 2026, ~20:08 IST based on the visible timestamps in CAM 1 + 2).
-# This makes events line up time-wise with the sales CSV (which is from
-# the same day) so conversion math works.
-VIDEO_START_TIME = datetime(2026, 4, 10, 20, 8, 0, tzinfo=timezone(timedelta(hours=5, minutes=30)))
+VIDEO_START_TIME = datetime(
+    2026, 4, 10, 20, 8, 0,
+    tzinfo=timezone(timedelta(hours=5, minutes=30)),
+)
 
 
 def load_yaml(path):
@@ -54,70 +47,91 @@ def load_yaml(path):
 
 
 def event_time_from(t_seconds):
-    """Convert 'seconds into the video' to an ISO timestamp aligned to VIDEO_START_TIME."""
-    dt = VIDEO_START_TIME + timedelta(seconds=t_seconds)
-    return dt.isoformat()
+    return (VIDEO_START_TIME + timedelta(seconds=t_seconds)).isoformat()
 
 
 def get_footpoint(box_xyxy):
-    """Bottom-center of bbox = the person's foot point on the floor."""
     x1, y1, x2, y2 = box_xyxy
     return ((x1 + x2) / 2.0, float(y2))
 
 
-def process_camera(camera_cfg, thresholds, models_cfg, store_profile, conn, model):
-    """Run the full pipeline for one camera and write events to DB."""
+def build_data_quality_flags(camera_cfg):
+    caps = camera_cfg["capabilities"]
+    return {
+        "detection_enabled": caps["detection"]["enabled"],
+        "tracking_enabled": caps["tracking"]["enabled"],
+        "entry_counting_enabled": caps["entry_counting"]["enabled"],
+        "zone_tracking_enabled": caps["zone_tracking"]["enabled"],
+        "transaction_correlation_enabled": caps["transaction_correlation"]["enabled"],
+    }
+
+
+def process_camera(camera_cfg, thresholds, models_cfg, conn, model):
     cam_id = camera_cfg["camera_id"]
     store_id = camera_cfg["store_id"]
     config_version = camera_cfg["config_version"]
     model_version = models_cfg["detector"]["model_version"]
     tracker_version = models_cfg["tracker"]["tracker_version"]
 
+    caps = camera_cfg["capabilities"]
+    entry_enabled = caps["entry_counting"]["enabled"]
+    zones_enabled = caps["zone_tracking"]["enabled"]
+    data_quality = build_data_quality_flags(camera_cfg)
+
     video_path = camera_cfg["video"]["path"]
     process_every_n = camera_cfg["video"]["process_every_n_frames"]
-    zones = camera_cfg.get("zones", [])
+    zones = caps["zone_tracking"].get("zones", []) if zones_enabled else []
 
     source = "/purplle/" + store_id + "/camera/" + cam_id
 
     print("")
-    print("=== Processing " + cam_id + " (" + camera_cfg.get("purpose", "?") + ") ===")
-    print("Video: " + video_path)
+    print("=== Processing " + cam_id + " (" + camera_cfg.get("camera_role", "?") + ") ===")
+    print("  Capabilities: entry_counting=" + str(entry_enabled) +
+          ", zone_tracking=" + str(zones_enabled))
+    print("  Video: " + video_path)
 
     if not Path(video_path).exists():
-        print("[ERROR] Video file not found at " + video_path)
-        return {"camera_id": cam_id, "ok": False, "reason": "video_not_found"}
+        print("  [ERROR] Video file not found")
+        return _emit_failure_summary(conn, cam_id, store_id, source, config_version,
+                                     model_version, tracker_version, data_quality,
+                                     reason="video_not_found")
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
-        print("[ERROR] Could not open video")
-        return {"camera_id": cam_id, "ok": False, "reason": "could_not_open"}
+        print("  [ERROR] Could not open video")
+        return _emit_failure_summary(conn, cam_id, store_id, source, config_version,
+                                     model_version, tracker_version, data_quality,
+                                     reason="could_not_open_video")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-    print("Video info: " + str(fps) + " fps, " + str(total_frames) + " frames")
+    print("  Video info: " + str(round(fps, 1)) + " fps, " + str(total_frames) + " frames")
 
-    # Build the line-crossing detector for this camera
-    entry = camera_cfg["entry_line"]
-    line_det = LineCrossingDetector(
-        line_p1=tuple(entry["points"][0]),
-        line_p2=tuple(entry["points"][1]),
-        in_direction=entry["in_direction"],
-        hysteresis_frames=thresholds["line_crossing"]["hysteresis_frames"],
-        min_track_age_frames=thresholds["line_crossing"]["min_track_age_frames"],
-        cooldown_seconds=thresholds["line_crossing"]["cooldown_seconds"],
-        line_id=entry["line_id"],
-    )
+    line_det = None
+    if entry_enabled:
+        ec = caps["entry_counting"]
+        line_det = LineCrossingDetector(
+            line_p1=tuple(ec["points"][0]),
+            line_p2=tuple(ec["points"][1]),
+            in_direction=ec["direction"],
+            hysteresis_frames=thresholds["line_crossing"]["hysteresis_frames"],
+            min_track_age_frames=thresholds["line_crossing"]["min_track_age_frames"],
+            cooldown_seconds=thresholds["line_crossing"]["cooldown_seconds"],
+            line_id=ec["line_id"],
+        )
 
-    # Per-track current zone for zone enter/exit events
     track_current_zone = {}
+    track_first_seen_t = {}
+    track_last_seen_t = {}
 
-    # Counters
     n_processed = 0
     n_detections = 0
     n_entered = 0
     n_exited = 0
-    n_zone_events = 0
+    n_zone_enter_events = 0
+    n_zone_exit_events = 0
     unique_tracks = set()
+    max_people_in_frame = 0
 
     frame_idx = 0
     while True:
@@ -142,21 +156,25 @@ def process_camera(camera_cfg, thresholds, models_cfg, store_profile, conn, mode
             iou=models_cfg["detector"]["nms_iou_threshold"],
         )
 
+        people_this_frame = 0
         if results and len(results) > 0:
             r = results[0]
             if r.boxes is not None and len(r.boxes) > 0 and r.boxes.id is not None:
                 boxes = r.boxes.xyxy.cpu().numpy().tolist()
                 confs = r.boxes.conf.cpu().numpy().tolist()
                 ids = [int(t) for t in r.boxes.id.cpu().numpy().tolist()]
+                people_this_frame = len(boxes)
 
                 for box, conf, tid in zip(boxes, confs, ids):
                     unique_tracks.add(tid)
                     n_detections += 1
+                    if tid not in track_first_seen_t:
+                        track_first_seen_t[tid] = t_seconds
+                    track_last_seen_t[tid] = t_seconds
 
                     fx, fy = get_footpoint(box)
 
-                    # --- Line crossing ---
-                    if line_det.is_active():
+                    if line_det is not None:
                         lc_event = line_det.update(
                             track_id=tid,
                             footpoint=(fx, fy),
@@ -182,6 +200,7 @@ def process_camera(camera_cfg, thresholds, models_cfg, store_profile, conn, mode
                                     "bbox_xyxy": box,
                                     "frame_idx": frame_idx,
                                     "t_seconds": t_seconds,
+                                    "data_quality": data_quality,
                                 },
                             )
                             if insert_event(conn, envelope):
@@ -190,112 +209,155 @@ def process_camera(camera_cfg, thresholds, models_cfg, store_profile, conn, mode
                                 else:
                                     n_exited += 1
 
-                    # --- Zone tracking ---
-                    zone_id = find_zone(fx, fy, zones)
-                    prev_zone = track_current_zone.get(tid)
-                    if zone_id != prev_zone:
-                        # Exit previous zone if any
-                        if prev_zone is not None:
-                            envelope = make_event(
-                                event_type=EVENT_ZONE_EXITED,
-                                source=source,
-                                event_time=ev_time,
-                                store_id=store_id,
-                                camera_id=cam_id,
-                                track_id=tid,
-                                zone_id=prev_zone,
-                                confidence=conf,
-                                model_version=model_version,
-                                tracker_version=tracker_version,
-                                config_version=config_version,
-                                data={
-                                    "footpoint": [fx, fy],
-                                    "frame_idx": frame_idx,
-                                    "t_seconds": t_seconds,
-                                },
-                            )
-                            if insert_event(conn, envelope):
-                                n_zone_events += 1
-                        # Enter new zone if any
-                        if zone_id is not None:
-                            envelope = make_event(
-                                event_type=EVENT_ZONE_ENTERED,
-                                source=source,
-                                event_time=ev_time,
-                                store_id=store_id,
-                                camera_id=cam_id,
-                                track_id=tid,
-                                zone_id=zone_id,
-                                confidence=conf,
-                                model_version=model_version,
-                                tracker_version=tracker_version,
-                                config_version=config_version,
-                                data={
-                                    "footpoint": [fx, fy],
-                                    "frame_idx": frame_idx,
-                                    "t_seconds": t_seconds,
-                                },
-                            )
-                            if insert_event(conn, envelope):
-                                n_zone_events += 1
-                        track_current_zone[tid] = zone_id
+                    if zones_enabled:
+                        zone_id = find_zone(fx, fy, zones)
+                        prev_zone = track_current_zone.get(tid)
+                        if zone_id != prev_zone:
+                            if prev_zone is not None:
+                                envelope = make_event(
+                                    event_type=EVENT_ZONE_EXITED,
+                                    source=source,
+                                    event_time=ev_time,
+                                    store_id=store_id,
+                                    camera_id=cam_id,
+                                    track_id=tid,
+                                    zone_id=prev_zone,
+                                    confidence=conf,
+                                    model_version=model_version,
+                                    tracker_version=tracker_version,
+                                    config_version=config_version,
+                                    data={
+                                        "footpoint": [fx, fy],
+                                        "frame_idx": frame_idx,
+                                        "t_seconds": t_seconds,
+                                        "data_quality": data_quality,
+                                    },
+                                )
+                                if insert_event(conn, envelope):
+                                    n_zone_exit_events += 1
+                            if zone_id is not None:
+                                envelope = make_event(
+                                    event_type=EVENT_ZONE_ENTERED,
+                                    source=source,
+                                    event_time=ev_time,
+                                    store_id=store_id,
+                                    camera_id=cam_id,
+                                    track_id=tid,
+                                    zone_id=zone_id,
+                                    confidence=conf,
+                                    model_version=model_version,
+                                    tracker_version=tracker_version,
+                                    config_version=config_version,
+                                    data={
+                                        "footpoint": [fx, fy],
+                                        "frame_idx": frame_idx,
+                                        "t_seconds": t_seconds,
+                                        "data_quality": data_quality,
+                                    },
+                                )
+                                if insert_event(conn, envelope):
+                                    n_zone_enter_events += 1
+                            track_current_zone[tid] = zone_id
+
+        if people_this_frame > max_people_in_frame:
+            max_people_in_frame = people_this_frame
 
         frame_idx += 1
         n_processed += 1
 
         if n_processed % 200 == 0:
             print("  " + str(n_processed) + " processed, dets=" + str(n_detections) +
-                  ", entries=" + str(n_entered) + ", exits=" + str(n_exited) +
-                  ", zone_events=" + str(n_zone_events))
+                  ", tracks=" + str(len(unique_tracks)) +
+                  ", entries=" + str(n_entered) +
+                  ", zone_enters=" + str(n_zone_enter_events))
 
     cap.release()
 
-    summary = {
+    durations = [track_last_seen_t[t] - track_first_seen_t[t]
+                 for t in track_first_seen_t.keys()]
+    avg_track_duration = sum(durations) / len(durations) if durations else 0.0
+    max_track_duration = max(durations) if durations else 0.0
+
+    summary_data = {
         "camera_id": cam_id,
-        "ok": True,
+        "camera_role": camera_cfg.get("camera_role", ""),
         "frames_read": frame_idx,
         "frames_processed": n_processed,
-        "detections": n_detections,
+        "person_detections": n_detections,
         "unique_tracks": len(unique_tracks),
-        "entries": n_entered,
-        "exits": n_exited,
-        "zone_events": n_zone_events,
+        "max_people_in_single_frame": max_people_in_frame,
+        "avg_track_duration_seconds": round(avg_track_duration, 2),
+        "max_track_duration_seconds": round(max_track_duration, 2),
+        "entries_counted": n_entered if entry_enabled else None,
+        "exits_counted": n_exited if entry_enabled else None,
+        "zone_enter_events": n_zone_enter_events if zones_enabled else None,
+        "zone_exit_events": n_zone_exit_events if zones_enabled else None,
+        "data_quality": data_quality,
     }
-    print("Summary " + cam_id + ": " + json.dumps(summary))
 
-    # Emit a pipeline status event so we have a record of this camera's run
-    status_env = make_event(
-        event_type=EVENT_PIPELINE_STATUS,
+    summary_envelope = make_event(
+        event_type=EVENT_CAMERA_SUMMARY,
         source=source,
-        event_time=ev_time,
+        event_time=event_time_from(frame_idx / fps),
         store_id=store_id,
         camera_id=cam_id,
         model_version=model_version,
         tracker_version=tracker_version,
         config_version=config_version,
-        data=summary,
+        data=summary_data,
     )
-    insert_event(conn, status_env)
+    insert_event(conn, summary_envelope)
 
-    return summary
+    print("  Summary: detections=" + str(n_detections) +
+          ", unique_tracks=" + str(len(unique_tracks)) +
+          ", entries=" + str(summary_data["entries_counted"]) +
+          ", zone_enters=" + str(summary_data["zone_enter_events"]))
+
+    return summary_data
+
+
+def _emit_failure_summary(conn, cam_id, store_id, source, config_version,
+                          model_version, tracker_version, data_quality, reason):
+    summary_data = {
+        "camera_id": cam_id,
+        "status": "failed",
+        "reason": reason,
+        "frames_processed": 0,
+        "person_detections": 0,
+        "unique_tracks": 0,
+        "entries_counted": None,
+        "exits_counted": None,
+        "zone_enter_events": None,
+        "zone_exit_events": None,
+        "data_quality": data_quality,
+    }
+    envelope = make_event(
+        event_type=EVENT_CAMERA_SUMMARY,
+        source=source,
+        event_time=datetime.now(timezone.utc).isoformat(),
+        store_id=store_id,
+        camera_id=cam_id,
+        model_version=model_version,
+        tracker_version=tracker_version,
+        config_version=config_version,
+        data=summary_data,
+    )
+    insert_event(conn, envelope)
+    return summary_data
 
 
 def main():
     print("Pipeline starting at " + datetime.now(timezone.utc).isoformat())
 
-    # 1. Initialize the database (idempotent — safe to re-run)
     initialize_schema(DEFAULT_DB_PATH)
     print("DB ready: " + json.dumps(health_summary(DEFAULT_DB_PATH)))
 
-    # 2. Load all configs
     store_profile = load_yaml(CONFIGS_DIR / "store_profile.yaml")
     thresholds = load_yaml(CONFIGS_DIR / "thresholds.yaml")
     models_cfg = load_yaml(CONFIGS_DIR / "models.yaml")
 
-    # 3. Determine processing order
     cameras_to_process = store_profile.get("processing_order") or store_profile["cameras"]
 
-    # ENV override: PIPELINE_ONLY_CAMERA=cam-03 -> process just that one
     only = os.environ.get("PIPELINE_ONLY_CAMERA")
     if only:
         cameras_to_process = [only]
@@ -303,21 +365,17 @@ def main():
 
     print("Processing order: " + str(cameras_to_process))
 
-    # 4. Load YOLO model once (cached weights baked into image)
     print("Loading YOLO model: " + models_cfg["detector"]["model_name"] + " ...")
     model = YOLO("yolo11n.pt")
 
-    # 5. Open DB connection (one writer, persistent for the run)
     conn = connect(DEFAULT_DB_PATH)
-
-    # 6. Process each camera
     summaries = []
     try:
         for cam_id in cameras_to_process:
             cam_path = CONFIGS_DIR / "cameras" / (cam_id + ".yaml")
             cam_cfg = load_yaml(cam_path)
             summaries.append(
-                process_camera(cam_cfg, thresholds, models_cfg, store_profile, conn, model)
+                process_camera(cam_cfg, thresholds, models_cfg, conn, model)
             )
     finally:
         conn.close()
@@ -325,8 +383,10 @@ def main():
     print("")
     print("=== Pipeline complete ===")
     print("Final DB state: " + json.dumps(health_summary(DEFAULT_DB_PATH)))
+    print("")
+    print("Per-camera summaries:")
     for s in summaries:
-        print(json.dumps(s))
+        print("  " + json.dumps(s))
 
 
 if __name__ == "__main__":

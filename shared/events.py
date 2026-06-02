@@ -23,6 +23,7 @@ EVENT_ZONE_ENTERED = "com.purplle.store.zone.entered.v1"
 EVENT_ZONE_EXITED = "com.purplle.store.zone.exited.v1"
 EVENT_TRACK_LOST = "com.purplle.store.track.lost.v1"
 EVENT_PIPELINE_STATUS = "com.purplle.store.pipeline.status.v1"
+EVENT_CAMERA_SUMMARY = "com.purplle.store.camera.summary.v1"
 
 
 def now_iso() -> str:
