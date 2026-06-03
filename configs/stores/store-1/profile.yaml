@@ -1,5 +1,5 @@
 ﻿schema_version: "1.0"
-config_version: "store-1-profile-v5"
+config_version: "store-1-profile-v6"
 
 store:
   store_id: "store-1"
@@ -24,7 +24,7 @@ sales:
     salesperson_name: "salesperson_name"
     amount: "total_amount"
     store_id: "store_id"
-  date_format: "%d-%b-%Y"
+  date_format: "%d-%m-%Y"
   time_format: "%H:%M:%S"
 
 cameras:
