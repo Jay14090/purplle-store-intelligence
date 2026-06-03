@@ -1,13 +1,8 @@
-# CAM 1 — Mounted above entrance, facing IN. Skincare brands wall.
-# This camera sees the doorway head-on at the bottom of frame, making it
-# the BEST camera for entry counting (people entering appear at bottom and
-# move up into the store).
-
-schema_version: "1.0"
-config_version: "cam-01-v3"
+﻿schema_version: "1.0"
+config_version: "cam-01-v4"
 
 camera_id: "cam-01"
-store_id: "brigade-bangalore"
+store_id: "store-1"
 camera_role: "entrance_and_skincare_view"
 description: "Above-door camera, looks IN, sees skincare wall + entrance threshold"
 
@@ -17,7 +12,7 @@ calibration:
   image_height: 1080
 
 video:
-  path: "/app/data/videos/extracted/CCTV Footage/CAM 1.mp4"
+  path: "/app/data/store_1/CAM 1 - zone.mp4"
   source_fps: 30
   process_every_n_frames: 3
 
@@ -35,8 +30,6 @@ capabilities:
   entry_counting:
     enabled: true
     line_id: "entry-main-doorway"
-    # Horizontal-ish line near the bottom of the frame where the doorway is.
-    # People walking INTO the store cross this line going UP (negative_y).
     points:
       - [200, 980]
       - [1500, 980]

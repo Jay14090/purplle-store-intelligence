@@ -1,0 +1,18 @@
+﻿# Top-level registry of stores managed by this deployment.
+schema_version: "1.0"
+config_version: "stores-v1"
+
+stores:
+  - store_id: "store-1"
+    profile_path: "stores/store-1/profile.yaml"
+    enabled: true
+    description: "Brigade Bangalore - original calibrated store. Has sales CSV."
+
+  - store_id: "store-2"
+    profile_path: "stores/store-2/profile.yaml"
+    enabled: true
+    description: "Second store. Different layout, different camera names. No sales data provided."
+
+processing_order:
+  - store-1
+  - store-2

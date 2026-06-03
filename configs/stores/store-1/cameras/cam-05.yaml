@@ -1,11 +1,8 @@
-# CAM 5 — Mounted above billing counter. Sees cashier + customer at checkout.
-# Used to correlate "person at customer-side of counter" with sales CSV entries.
-
-schema_version: "1.0"
-config_version: "cam-05-v3"
+﻿schema_version: "1.0"
+config_version: "cam-05-v4"
 
 camera_id: "cam-05"
-store_id: "brigade-bangalore"
+store_id: "store-1"
 camera_role: "billing_counter_view"
 description: "Top-down view of billing counter for transaction correlation"
 
@@ -15,7 +12,7 @@ calibration:
   image_height: 1080
 
 video:
-  path: "/app/data/videos/extracted/CCTV Footage/CAM 5.mp4"
+  path: "/app/data/store_1/CAM 5 - billing.mp4"
   source_fps: 25
   process_every_n_frames: 3
 

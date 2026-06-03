@@ -1,17 +1,8 @@
-# CAM 3 — Side-angle camera at the doorway, mostly sees the mall corridor outside.
-# After diagnostic analysis (see data/debug/cam-03_track_overlay.png) we found that
-# the door threshold is heavily obstructed by glass in this angle and most tracks
-# are people walking past in the corridor.
-#
-# Decision: disable entry_counting here (CAM 1 is the entry counter).
-# Keep zone tracking active so we still get a useful business signal:
-# "store-front passerby traffic" — how many people walk past the storefront.
-
-schema_version: "1.0"
-config_version: "cam-03-v3"
+﻿schema_version: "1.0"
+config_version: "cam-03-v4"
 
 camera_id: "cam-03"
-store_id: "brigade-bangalore"
+store_id: "store-1"
 camera_role: "storefront_corridor_view"
 description: "Side-angle camera; corridor traffic and storefront passerby tracking"
 
@@ -21,7 +12,7 @@ calibration:
   image_height: 1080
 
 video:
-  path: "/app/data/videos/extracted/CCTV Footage/CAM 3.mp4"
+  path: "/app/data/store_1/CAM 3 - entry.mp4"
   source_fps: 30
   process_every_n_frames: 3
 

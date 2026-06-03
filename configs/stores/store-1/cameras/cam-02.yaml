@@ -1,12 +1,8 @@
-# CAM 2 — Mounted above entrance, facing IN. Makeup brands wall + accessories.
-# Same physical mount as CAM 1, slightly different angle covering opposite wall.
-# We use this primarily for zone tracking on the makeup side.
-
-schema_version: "1.0"
-config_version: "cam-02-v3"
+﻿schema_version: "1.0"
+config_version: "cam-02-v4"
 
 camera_id: "cam-02"
-store_id: "brigade-bangalore"
+store_id: "store-1"
 camera_role: "makeup_and_accessories_view"
 description: "Above-door camera, looks IN, sees makeup wall + PMU vanity"
 
@@ -16,7 +12,7 @@ calibration:
   image_height: 1080
 
 video:
-  path: "/app/data/videos/extracted/CCTV Footage/CAM 2.mp4"
+  path: "/app/data/store_1/CAM 2 - zone.mp4"
   source_fps: 30
   process_every_n_frames: 3
 
@@ -31,8 +27,6 @@ capabilities:
   tracking:
     enabled: true
 
-  # Entry counting disabled here. CAM 1 covers entries for this physical doorway.
-  # Two cameras counting the same doorway would inflate footfall.
   entry_counting:
     enabled: false
     reason: "redundant_with_cam-01_for_same_doorway"
