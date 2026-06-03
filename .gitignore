@@ -4,51 +4,37 @@ __pycache__/
 *$py.class
 *.so
 .Python
-env/
-venv/
 .venv/
+venv/
 ENV/
+env/
 *.egg-info/
 .pytest_cache/
-.mypy_cache/
-.ruff_cache/
 
-# Data — never commit videos or large files
-data/videos/*
-!data/videos/.gitkeep
-data/debug/*
-!data/debug/.gitkeep
-data/*.db
-data/*.db-wal
-data/*.db-shm
-data/*.sqlite
-data/*.sqlite3
+# Database files (large + regenerable)
+data/store.db
+data/store.db-wal
+data/store.db-shm
 
-# Model weights — bake into Docker image, don't commit
-*.onnx
+# Video files (too large for git)
+data/videos/
+data/store_1/*.mp4
+data/store_2/*.mp4
+*.mp4
+*.zip
+
+# Debug output
+data/debug/
+
+# Model weights (auto-downloaded)
+yolo11n.pt
 *.pt
-*.weights
 
 # IDE
 .vscode/
 .idea/
 *.swp
-*.swo
 
 # OS
 .DS_Store
 Thumbs.db
-desktop.ini
-
-# Secrets / env
-.env
-.env.local
-*.key
-*.pem
-
-# Docker
-docker-compose.override.yml
-
-# Logs
-*.log
-logs/
