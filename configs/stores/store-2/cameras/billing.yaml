@@ -1,0 +1,64 @@
+﻿schema_version: "1.0"
+config_version: "billing-v1"
+
+camera_id: "billing"
+store_id: "store-2"
+camera_role: "billing_counter_view"
+description: "Top-down billing counter view. Two cashier stations. Customer side at top."
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 960
+  image_height: 1080
+
+video:
+  path: "/app/data/store_2/billing_area.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
+
+frame_quality:
+  min_brightness: 20
+  max_brightness: 240
+  blur_threshold: 50.0
+
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
+
+  entry_counting:
+    enabled: false
+    reason: "counter_view_no_store_entrance_visible"
+
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "customer-side"
+        type: "checkout"
+        polygon:
+          - [200, 200]
+          - [800, 200]
+          - [800, 600]
+          - [200, 600]
+
+      - zone_id: "counter-surface"
+        type: "checkout"
+        polygon:
+          - [200, 600]
+          - [800, 600]
+          - [800, 800]
+          - [200, 800]
+
+      - zone_id: "cashier-side"
+        type: "staff"
+        polygon:
+          - [200, 800]
+          - [800, 800]
+          - [800, 1080]
+          - [200, 1080]
+
+  transaction_correlation:
+    enabled: true
+
+privacy_masks: []

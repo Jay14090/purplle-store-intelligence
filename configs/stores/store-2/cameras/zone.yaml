@@ -1,0 +1,72 @@
+﻿schema_version: "1.0"
+config_version: "zone-v1"
+
+camera_id: "zone"
+store_id: "store-2"
+camera_role: "product_aisle_view"
+description: "Inside-store camera covering product shelves and customer browsing area."
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 960
+  image_height: 1080
+
+video:
+  path: "/app/data/store_2/zone.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
+
+frame_quality:
+  min_brightness: 20
+  max_brightness: 240
+  blur_threshold: 50.0
+
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
+
+  entry_counting:
+    enabled: false
+    reason: "no_store_entrance_visible_in_aisle_view"
+
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "shelf-left"
+        type: "brand"
+        polygon:
+          - [0, 200]
+          - [400, 200]
+          - [400, 900]
+          - [0, 900]
+
+      - zone_id: "aisle-center"
+        type: "browse"
+        polygon:
+          - [400, 400]
+          - [600, 400]
+          - [600, 1080]
+          - [400, 1080]
+
+      - zone_id: "shelf-right"
+        type: "brand"
+        polygon:
+          - [600, 200]
+          - [960, 200]
+          - [960, 900]
+          - [600, 900]
+
+      - zone_id: "center-display"
+        type: "browse"
+        polygon:
+          - [350, 850]
+          - [650, 850]
+          - [650, 1080]
+          - [350, 1080]
+
+  transaction_correlation:
+    enabled: false
+
+privacy_masks: []

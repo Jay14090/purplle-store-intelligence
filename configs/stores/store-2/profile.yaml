@@ -1,0 +1,40 @@
+﻿schema_version: "1.0"
+config_version: "store-2-profile-v1"
+
+store:
+  store_id: "store-2"
+  store_name: "Purplle Store 2"
+  internal_store_code: "ST-002"
+  city: "Unknown"
+  timezone: "Asia/Kolkata"
+
+operating_hours:
+  open: "10:00"
+  close: "22:00"
+  off_hours_action: "log_only"
+
+sales:
+  csv_path: "/app/data/store_2/sales.csv"
+  columns:
+    invoice_id: "Invoice Number"
+    order_id: "Order ID"
+    timestamp_date: "Date"
+    timestamp_time: "Time"
+    salesperson_id: "SAlesperson ID"
+    salesperson_name: "Salesperson Name"
+    amount: "Total Amount"
+    store_id: "Store Code"
+  date_format: "%d-%b-%Y"
+  time_format: "%H:%M:%S"
+
+cameras:
+  - entry-1
+  - entry-2
+  - zone
+  - billing
+
+processing_order:
+  - entry-1
+  - entry-2
+  - zone
+  - billing

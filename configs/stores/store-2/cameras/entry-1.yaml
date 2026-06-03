@@ -1,0 +1,68 @@
+﻿schema_version: "1.0"
+config_version: "entry-1-v1"
+
+camera_id: "entry-1"
+store_id: "store-2"
+camera_role: "entrance_view"
+description: "Looking OUT through glass doorway. Primary entry counter for store-2."
+
+calibration:
+  coordinate_space: "original_frame"
+  image_width: 960
+  image_height: 1080
+
+video:
+  path: "/app/data/store_2/entry 1.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
+
+frame_quality:
+  min_brightness: 20
+  max_brightness: 240
+  blur_threshold: 50.0
+
+capabilities:
+  detection:
+    enabled: true
+  tracking:
+    enabled: true
+
+  entry_counting:
+    enabled: true
+    line_id: "entry-doorway-store-2"
+    points:
+      - [80, 700]
+      - [880, 700]
+    direction: "positive_y"
+
+  zone_tracking:
+    enabled: true
+    zones:
+      - zone_id: "outside-mall-corridor"
+        type: "transit"
+        polygon:
+          - [0, 0]
+          - [960, 0]
+          - [960, 400]
+          - [0, 400]
+
+      - zone_id: "doorway-threshold"
+        type: "transit"
+        polygon:
+          - [80, 400]
+          - [880, 400]
+          - [880, 750]
+          - [80, 750]
+
+      - zone_id: "inside-entrance"
+        type: "transit"
+        polygon:
+          - [80, 750]
+          - [880, 750]
+          - [880, 1080]
+          - [80, 1080]
+
+  transaction_correlation:
+    enabled: false
+
+privacy_masks: []
