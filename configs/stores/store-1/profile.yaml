@@ -1,5 +1,5 @@
 ﻿schema_version: "1.0"
-config_version: "store-1-profile-v4"
+config_version: "store-1-profile-v5"
 
 store:
   store_id: "store-1"
@@ -16,14 +16,14 @@ operating_hours:
 sales:
   csv_path: "/app/data/sales.csv"
   columns:
-    invoice_id: "Invoice Number"
-    order_id: "Order ID"
-    timestamp_date: "Date"
-    timestamp_time: "Time"
-    salesperson_id: "SAlesperson ID"
-    salesperson_name: "Salesperson Name"
-    amount: "Total Amount"
-    store_id: "Store Code"
+    invoice_id: "invoice_number"
+    order_id: "order_id"
+    timestamp_date: "order_date"
+    timestamp_time: "order_time"
+    salesperson_id: "salesperson_id"
+    salesperson_name: "salesperson_name"
+    amount: "total_amount"
+    store_id: "store_id"
   date_format: "%d-%b-%Y"
   time_format: "%H:%M:%S"
 
