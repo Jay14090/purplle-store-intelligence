@@ -82,16 +82,12 @@ def process_camera(camera_cfg, thresholds, models_cfg, conn, model, base_time):
 
     if not Path(video_path).exists():
         print("  [ERROR] Video file not found")
-        return _emit_failure_summary(conn, cam_id, store_id, source, config_version,
-                                     model_version, tracker_version, data_quality,
-                                     base_time, reason="video_not_found")
+        return _emit_failure_summary(conn, cam_id, store_id, source, config_version, model_version, tracker_version, data_quality, base_time, reason="video_not_found")
 
     cap = cv2.VideoCapture(video_path)
     if not cap.isOpened():
         print("  [ERROR] Could not open video")
-        return _emit_failure_summary(conn, cam_id, store_id, source, config_version,
-                                     model_version, tracker_version, data_quality,
-                                     base_time, reason="could_not_open_video")
+        return _emit_failure_summary(conn, cam_id, store_id, source, config_version, model_version, tracker_version, data_quality, base_time, reason="could_not_open_video")
 
     fps = cap.get(cv2.CAP_PROP_FPS) or 30.0
     total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
