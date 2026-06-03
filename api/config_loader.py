@@ -1,27 +1,12 @@
-"""
-Config loader and validator.
-
-Loads all YAML configs at startup, validates them with Pydantic.
-If any config is malformed, the app refuses to start. This is intentional:
-silent fallback to defaults would be a form of verification hardcoding.
-
-Camera configs use a capabilities-based structure: each camera declares
-which analytics modules are calibrated for it. The pipeline runtime gates
-its behavior on these capabilities — uncalibrated modules are skipped
-with explicit data_quality flags instead of producing wrong numbers.
-
-Every event the system emits carries these config versions for replay & audit.
+﻿"""
+Config loader and validator. Multi-store aware.
 """
 from pathlib import Path
-from typing import List, Literal, Optional, Tuple
+from typing import List, Literal, Optional, Tuple, Dict
 
 import yaml
 from pydantic import BaseModel, Field, ValidationError, field_validator, model_validator
 
-
-# -----------------------------------------------------------------------------
-# Camera config — new capabilities-based structure
-# -----------------------------------------------------------------------------
 
 class VideoConfig(BaseModel):
     path: str
@@ -53,26 +38,18 @@ class EntryCountingCapability(BaseModel):
     enabled: bool
     line_id: Optional[str] = None
     points: Optional[List[Tuple[float, float]]] = None
-    direction: Optional[Literal[
-        "positive_x", "negative_x", "positive_y", "negative_y"
-    ]] = None
+    direction: Optional[Literal["positive_x", "negative_x", "positive_y", "negative_y"]] = None
     reason: Optional[str] = None
 
     @model_validator(mode="after")
     def validate_when_enabled(self):
         if self.enabled:
             if self.line_id is None or not self.line_id.strip():
-                raise ValueError(
-                    "entry_counting.enabled=true requires a non-empty line_id"
-                )
+                raise ValueError("entry_counting.enabled=true requires a non-empty line_id")
             if not self.points or len(self.points) != 2:
-                raise ValueError(
-                    "entry_counting.enabled=true requires exactly 2 line points"
-                )
+                raise ValueError("entry_counting.enabled=true requires exactly 2 line points")
             if self.direction is None:
-                raise ValueError(
-                    "entry_counting.enabled=true requires a direction"
-                )
+                raise ValueError("entry_counting.enabled=true requires a direction")
         return self
 
 
@@ -97,9 +74,7 @@ class ZoneTrackingCapability(BaseModel):
     @model_validator(mode="after")
     def validate_when_enabled(self):
         if self.enabled and len(self.zones) == 0:
-            raise ValueError(
-                "zone_tracking.enabled=true requires at least one zone"
-            )
+            raise ValueError("zone_tracking.enabled=true requires at least one zone")
         return self
 
     @field_validator("zones")
@@ -139,36 +114,20 @@ class CameraConfig(BaseModel):
 
     @model_validator(mode="after")
     def validate_geometry_bounds(self):
-        """Verify that all calibrated coordinates fall within image bounds."""
         w = self.calibration.image_width
         h = self.calibration.image_height
-
-        # Entry line bounds check
         if self.capabilities.entry_counting.enabled:
             pts = self.capabilities.entry_counting.points or []
             for i, (x, y) in enumerate(pts):
                 if not (0 <= x <= w) or not (0 <= y <= h):
-                    raise ValueError(
-                        f"entry_counting line point {i} ({x},{y}) "
-                        f"is outside image bounds {w}x{h}"
-                    )
-
-        # Zone polygon bounds check
+                    raise ValueError(f"entry_counting line point {i} ({x},{y}) outside image bounds {w}x{h}")
         if self.capabilities.zone_tracking.enabled:
             for z in self.capabilities.zone_tracking.zones:
                 for i, (x, y) in enumerate(z.polygon):
                     if not (0 <= x <= w) or not (0 <= y <= h):
-                        raise ValueError(
-                            f"zone '{z.zone_id}' polygon vertex {i} ({x},{y}) "
-                            f"is outside image bounds {w}x{h}"
-                        )
-
+                        raise ValueError(f"zone '{z.zone_id}' vertex {i} ({x},{y}) outside image bounds {w}x{h}")
         return self
 
-
-# -----------------------------------------------------------------------------
-# Thresholds config (unchanged from before)
-# -----------------------------------------------------------------------------
 
 class LineCrossingThresholds(BaseModel):
     hysteresis_frames: int = Field(ge=1, le=30)
@@ -221,10 +180,6 @@ class ThresholdsConfig(BaseModel):
     anomalies: AnomalyThresholds
 
 
-# -----------------------------------------------------------------------------
-# Models config (unchanged)
-# -----------------------------------------------------------------------------
-
 class DetectorConfig(BaseModel):
     model_name: str
     model_path: str
@@ -254,10 +209,6 @@ class ModelsConfig(BaseModel):
     detector: DetectorConfig
     tracker: TrackerConfig
 
-
-# -----------------------------------------------------------------------------
-# Store profile config (unchanged)
-# -----------------------------------------------------------------------------
 
 class StoreInfo(BaseModel):
     store_id: str
@@ -290,30 +241,32 @@ class StoreProfileConfig(BaseModel):
     processing_order: Optional[List[str]] = None
 
 
-# -----------------------------------------------------------------------------
-# Top-level bundle
-# -----------------------------------------------------------------------------
+class StoreEntry(BaseModel):
+    store_id: str
+    profile_path: str
+    enabled: bool = True
+    description: str = ""
 
-class SystemConfig(BaseModel):
-    cameras: dict
-    thresholds: ThresholdsConfig
-    models: ModelsConfig
-    store_profile: StoreProfileConfig
+
+class StoresRegistry(BaseModel):
+    schema_version: str
+    config_version: str
+    stores: List[StoreEntry]
+    processing_order: Optional[List[str]] = None
+
+
+class StoreBundle(BaseModel):
+    store_id: str
+    profile: StoreProfileConfig
+    cameras: Dict[str, CameraConfig]
 
     def version_stamp(self) -> dict:
         return {
-            "thresholds_version": self.thresholds.config_version,
-            "models_version": self.models.config_version,
-            "store_profile_version": self.store_profile.config_version,
-            "camera_versions": {
-                cid: c.config_version for cid, c in self.cameras.items()
-            },
-            "detector_version": self.models.detector.model_version,
-            "tracker_version": self.models.tracker.tracker_version,
+            "store_profile_version": self.profile.config_version,
+            "camera_versions": {cid: c.config_version for cid, c in self.cameras.items()},
         }
 
     def capability_summary(self) -> dict:
-        """Returns a per-camera capabilities summary for /config/capabilities endpoint."""
         out = {}
         for cid, cam in self.cameras.items():
             caps = cam.capabilities
@@ -339,9 +292,31 @@ class SystemConfig(BaseModel):
         return out
 
 
-# -----------------------------------------------------------------------------
-# Loader
-# -----------------------------------------------------------------------------
+class SystemConfig(BaseModel):
+    stores: Dict[str, StoreBundle]
+    thresholds: ThresholdsConfig
+    models: ModelsConfig
+    registry: StoresRegistry
+
+    def store_ids(self) -> List[str]:
+        return list(self.stores.keys())
+
+    def processing_order(self) -> List[str]:
+        return self.registry.processing_order or self.store_ids()
+
+    def version_stamp(self) -> dict:
+        return {
+            "registry_version": self.registry.config_version,
+            "thresholds_version": self.thresholds.config_version,
+            "models_version": self.models.config_version,
+            "stores": {sid: bundle.version_stamp() for sid, bundle in self.stores.items()},
+            "detector_version": self.models.detector.model_version,
+            "tracker_version": self.models.tracker.tracker_version,
+        }
+
+    def capability_summary(self) -> dict:
+        return {sid: bundle.capability_summary() for sid, bundle in self.stores.items()}
+
 
 class ConfigLoadError(Exception):
     pass
@@ -355,6 +330,36 @@ def _load_yaml(path: Path) -> dict:
             return yaml.safe_load(f)
     except yaml.YAMLError as e:
         raise ConfigLoadError(f"Invalid YAML in {path}: {e}")
+
+
+def _load_store_bundle(configs_dir: Path, store_entry: StoreEntry) -> StoreBundle:
+    profile_path = configs_dir / store_entry.profile_path
+    try:
+        profile = StoreProfileConfig(**_load_yaml(profile_path))
+    except ValidationError as e:
+        raise ConfigLoadError(f"{profile_path} validation failed:\n{e}")
+
+    if profile.store.store_id != store_entry.store_id:
+        raise ConfigLoadError(
+            f"{profile_path}: store_id '{profile.store.store_id}' does not match "
+            f"registry entry '{store_entry.store_id}'"
+        )
+
+    cameras_dir = profile_path.parent / "cameras"
+    cameras: Dict[str, CameraConfig] = {}
+    for cam_id in profile.cameras:
+        cam_file = cameras_dir / f"{cam_id}.yaml"
+        try:
+            cam = CameraConfig(**_load_yaml(cam_file))
+        except ValidationError as e:
+            raise ConfigLoadError(f"{cam_file.name} validation failed:\n{e}")
+        if cam.camera_id != cam_id:
+            raise ConfigLoadError(f"{cam_file.name}: camera_id '{cam.camera_id}' does not match filename-derived id '{cam_id}'")
+        if cam.store_id != store_entry.store_id:
+            raise ConfigLoadError(f"{cam_file.name}: store_id '{cam.store_id}' does not match declared store '{store_entry.store_id}'")
+        cameras[cam_id] = cam
+
+    return StoreBundle(store_id=store_entry.store_id, profile=profile, cameras=cameras)
 
 
 def load_system_config(configs_dir: str = "/app/configs") -> SystemConfig:
@@ -371,28 +376,15 @@ def load_system_config(configs_dir: str = "/app/configs") -> SystemConfig:
         raise ConfigLoadError(f"models.yaml validation failed:\n{e}")
 
     try:
-        store_profile = StoreProfileConfig(**_load_yaml(base / "store_profile.yaml"))
+        registry = StoresRegistry(**_load_yaml(base / "stores.yaml"))
     except ValidationError as e:
-        raise ConfigLoadError(f"store_profile.yaml validation failed:\n{e}")
+        raise ConfigLoadError(f"stores.yaml validation failed:\n{e}")
 
-    cameras: dict = {}
-    cameras_dir = base / "cameras"
-    for cam_id in store_profile.cameras:
-        cam_file = cameras_dir / f"{cam_id}.yaml"
-        try:
-            cam = CameraConfig(**_load_yaml(cam_file))
-        except ValidationError as e:
-            raise ConfigLoadError(f"{cam_file.name} validation failed:\n{e}")
-        if cam.camera_id != cam_id:
-            raise ConfigLoadError(
-                f"{cam_file.name}: camera_id '{cam.camera_id}' does not match "
-                f"filename-derived id '{cam_id}'"
-            )
-        cameras[cam_id] = cam
+    bundles: Dict[str, StoreBundle] = {}
+    for entry in registry.stores:
+        if not entry.enabled:
+            print(f"[config] Skipping disabled store: {entry.store_id}")
+            continue
+        bundles[entry.store_id] = _load_store_bundle(base, entry)
 
-    return SystemConfig(
-        cameras=cameras,
-        thresholds=thresholds,
-        models=models,
-        store_profile=store_profile,
-    )
+    return SystemConfig(stores=bundles, thresholds=thresholds, models=models, registry=registry)

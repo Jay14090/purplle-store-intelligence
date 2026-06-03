@@ -1,13 +1,7 @@
-"""
+﻿"""
 CloudEvents v1.0 envelope builder + event types.
-
-Every event the pipeline produces uses this format. Reasons:
-  - Standardized, debuggable, widely supported envelope
-  - source + id pair provides natural idempotency
-  - Reverse-DNS event types prevent collisions across systems
-  - Versioned event types (e.g. v1) enable schema evolution
-
-Event types are reverse-DNS namespaced under com.purplle.store.
+Multi-store: replay_key includes store_id so two stores can have the same
+track_id without colliding.
 """
 import json
 from datetime import datetime, timezone
@@ -27,7 +21,6 @@ EVENT_CAMERA_SUMMARY = "com.purplle.store.camera.summary.v1"
 
 
 def now_iso() -> str:
-    """Current UTC time as ISO 8601 string."""
     return datetime.now(timezone.utc).isoformat()
 
 
@@ -49,11 +42,11 @@ def make_event(
     confidence: Optional[float] = None,
     replay_key: Optional[str] = None,
 ) -> dict:
-    """Build a CloudEvents v1.0 envelope as a dict ready for DB insert."""
     event_id = str(ULID())
 
     if replay_key is None:
         replay_key = ":".join(str(x) for x in [
+            store_id,
             source,
             event_type,
             event_time,
@@ -63,7 +56,7 @@ def make_event(
         ])
 
     if subject is None and track_id is not None:
-        subject = "track/" + camera_id + "/" + str(track_id)
+        subject = "track/" + store_id + "/" + camera_id + "/" + str(track_id)
 
     return {
         "event_id": event_id,
@@ -88,10 +81,6 @@ def make_event(
 
 
 def insert_event(conn, envelope: dict) -> bool:
-    """
-    Insert a CloudEvents envelope into the events table.
-    Returns True if inserted, False if duplicate (replay_key already exists).
-    """
     try:
         conn.execute(
             "INSERT INTO events ("
@@ -102,24 +91,13 @@ def insert_event(conn, envelope: dict) -> bool:
             "replay_key, data, confidence"
             ") VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
             (
-                envelope["event_id"],
-                envelope["specversion"],
-                envelope["type"],
-                envelope["source"],
-                envelope["subject"],
-                envelope["event_time"],
-                envelope["processed_at"],
-                envelope["store_id"],
-                envelope["camera_id"],
-                envelope["track_id"],
-                envelope["zone_id"],
-                envelope["line_id"],
-                envelope["model_version"],
-                envelope["tracker_version"],
-                envelope["config_version"],
-                envelope["replay_key"],
-                envelope["data"],
-                envelope["confidence"],
+                envelope["event_id"], envelope["specversion"], envelope["type"],
+                envelope["source"], envelope["subject"],
+                envelope["event_time"], envelope["processed_at"],
+                envelope["store_id"], envelope["camera_id"], envelope["track_id"],
+                envelope["zone_id"], envelope["line_id"],
+                envelope["model_version"], envelope["tracker_version"], envelope["config_version"],
+                envelope["replay_key"], envelope["data"], envelope["confidence"],
             ),
         )
         return True
@@ -131,7 +109,6 @@ def insert_event(conn, envelope: dict) -> bool:
 
 
 def insert_dlq(conn, reason: str, raw_payload: dict) -> None:
-    """Drop an invalid event into the dead letter queue with a reason."""
     conn.execute(
         "INSERT INTO events_dlq (received_at, reason, raw_payload) VALUES (?, ?, ?)",
         (now_iso(), reason, json.dumps(raw_payload, separators=(",", ":"))),
