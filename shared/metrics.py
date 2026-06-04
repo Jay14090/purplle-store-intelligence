@@ -1,5 +1,10 @@
 ﻿"""
 Business-metrics computation. Multi-store + actor-aware + data-quality-aware.
+
+Key semantics:
+- Returns null (not 0) when conversion CANNOT be computed (no sales data).
+- Distinguishes "observed window" funnel stages from full-day sales context.
+- Always surfaces confidence level + caveat string.
 """
 import json
 import sqlite3
@@ -7,7 +12,7 @@ from datetime import datetime, timezone
 from typing import Optional
 
 
-def _iso_to_hour_key(ts: str) -> str:
+def _iso_to_hour_key(ts):
     dt = datetime.fromisoformat(ts)
     return dt.strftime("%Y-%m-%dT%H:00")
 
@@ -161,6 +166,15 @@ def _build_session_where(store_id, filter_staff):
     return where, tuple(params)
 
 
+def _has_sales_data(conn, store_id):
+    """Returns True if this store has any sales rows."""
+    if store_id:
+        row = conn.execute("SELECT COUNT(*) AS n FROM sales WHERE store_id = ?", (store_id,)).fetchone()
+    else:
+        row = conn.execute("SELECT COUNT(*) AS n FROM sales").fetchone()
+    return row and row["n"] > 0
+
+
 def _compute_conversion_confidence(session_hours, invoice_hours):
     session_hour_set = set(h for h, n in session_hours.items() if n > 0)
     invoice_hour_set = set(h for h, n in invoice_hours.items() if n > 0)
@@ -178,7 +192,6 @@ def _compute_conversion_confidence(session_hours, invoice_hours):
             "caveat": (
                 "Session footage covers only " + str(len(overlap)) + " of " +
                 str(len(invoice_hour_set)) + " hours with invoices. " +
-                "Conversion is a partial-window proxy, not a true hourly rate. " +
                 "Treat as directional only; see hourly_breakdown for exact coverage."
             ),
             "hours_with_sessions": sorted(session_hour_set),
@@ -291,7 +304,25 @@ def compute_top_level_metrics(conn, store_id=None, filter_staff=False):
             "actor_breakdown": actor_breakdown,
         }
 
-    if sysq["footfall_measurement_available"]:
+    # ----- CONVERSION (semantically correct now) -----
+    sales_available = _has_sales_data(conn, store_id)
+
+    if not sales_available:
+        conversion = {
+            "overall_rate": None,
+            "conversion_status": "not_applicable",
+            "reason": "No sales data available for this scope; conversion cannot be computed.",
+            "filter_staff_applied": filter_staff,
+            "method": "bucket_level_hourly",
+        }
+    elif not sysq["footfall_measurement_available"]:
+        conversion = {
+            "overall_rate": None,
+            "conversion_status": "not_applicable",
+            "reason": "Footfall measurement unavailable so conversion cannot be computed.",
+            "method": "bucket_level_hourly",
+        }
+    else:
         if store_id:
             sales_row = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n_invoices FROM sales WHERE store_id = ?", (store_id,)).fetchone()
         else:
@@ -338,19 +369,17 @@ def compute_top_level_metrics(conn, store_id=None, filter_staff=False):
             "overall_rate": overall_rate,
             "overall_rate_confidence": quality["confidence"],
             "overall_rate_caveat": quality.get("caveat"),
+            "conversion_status": "computed",
             "filter_staff_applied": filter_staff,
-            "total_unique_invoices_all_day": total_invoices,
+            "observed_window_invoices": total_invoices_aligned,
+            "observed_window_sessions": total_sessions_aligned,
+            "all_day_invoices": total_invoices,
             "hourly_breakdown": hourly_conversion,
             "method": "bucket_level_hourly",
             "method_caveat": (
-                "Conversion is hourly_invoices / hourly_sessions. Not per-session attribution. "
-                "If footage covers only a slice of an hour, the rate is a directional proxy."
+                "Conversion is hourly_invoices / hourly_sessions, restricted to "
+                "hours where both data sources overlap. Not per-session attribution."
             ),
-        }
-    else:
-        conversion = {
-            "overall_rate": None,
-            "reason": "footfall_measurement_unavailable_so_cannot_compute_conversion",
         }
 
     return {
@@ -432,6 +461,12 @@ def compute_zone_metrics(conn, store_id=None):
 
 
 def compute_funnel(conn, engagement_dwell_seconds, high_intent_min_zones, store_id=None, filter_staff=False):
+    """
+    NEW: Funnel is split into observed_window (real video coverage) and
+    all_day_sales_context (the wider sales data). The 'converted' stage
+    is now matched_sales_bucket_invoices - i.e. invoices in hours that
+    also have session data. NOT total_unique_invoices_all_day.
+    """
     pipeline = get_pipeline_status(conn, store_id)
     camera_summaries = get_camera_summaries(conn, store_id)
     sysq = get_system_data_quality(camera_summaries)
@@ -446,35 +481,89 @@ def compute_funnel(conn, engagement_dwell_seconds, high_intent_min_zones, store_
         }
 
     where, params = _build_session_where(store_id, filter_staff)
-    rows = conn.execute("SELECT dwell_seconds, zone_count, cash_counter_seconds FROM sessions" + where, params).fetchall()
-
-    if store_id:
-        invoice_count = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n FROM sales WHERE store_id = ?", (store_id,)).fetchone()
-    else:
-        invoice_count = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n FROM sales").fetchone()
+    rows = conn.execute("SELECT entered_at, dwell_seconds, zone_count, cash_counter_seconds FROM sessions" + where, params).fetchall()
 
     n_entered = len(rows)
     n_engaged = sum(1 for r in rows if (r["dwell_seconds"] or 0) >= engagement_dwell_seconds or (r["zone_count"] or 0) >= 1)
     n_high_intent = sum(1 for r in rows if (r["zone_count"] or 0) >= high_intent_min_zones)
-    n_converted_proxy = invoice_count["n"] if invoice_count else 0
 
-    funnel = [
+    # Compute matched invoices in observed window
+    session_hours = set()
+    for r in rows:
+        session_hours.add(_iso_to_hour_key(r["entered_at"]))
+
+    sales_available = _has_sales_data(conn, store_id)
+    n_matched_invoices = 0
+    n_all_day_invoices = 0
+    if sales_available:
+        if store_id:
+            invoice_rows = conn.execute("SELECT sale_time, invoice_id FROM sales WHERE store_id = ?", (store_id,)).fetchall()
+        else:
+            invoice_rows = conn.execute("SELECT sale_time, invoice_id FROM sales").fetchall()
+        seen_invoices = set()
+        for r in invoice_rows:
+            if r["invoice_id"]:
+                seen_invoices.add(r["invoice_id"])
+            if r["sale_time"]:
+                try:
+                    hk = _iso_to_hour_key(r["sale_time"])
+                    if hk in session_hours:
+                        n_matched_invoices += 1
+                except Exception:
+                    pass
+        n_all_day_invoices = len(seen_invoices)
+
+    observed_funnel = [
         {"stage": "entered", "count": n_entered},
-        {"stage": "engaged", "count": n_engaged, "definition": "dwell >= " + str(engagement_dwell_seconds) + "s OR visited >= 1 zone"},
-        {"stage": "high_intent", "count": n_high_intent, "definition": "visited >= " + str(high_intent_min_zones) + " zones"},
-        {"stage": "converted", "count": n_converted_proxy, "definition": "unique invoices in sales", "caveat": "bucket-level, not per-session"},
+        {"stage": "engaged", "count": n_engaged,
+         "definition": "dwell >= " + str(engagement_dwell_seconds) + "s OR visited >= 1 zone"},
+        {"stage": "high_intent", "count": n_high_intent,
+         "definition": "visited >= " + str(high_intent_min_zones) + " zones"},
+        {"stage": "converted", "count": n_matched_invoices,
+         "definition": "invoices in hours where sessions also observed (bucket proxy)"},
     ]
+
+    if sales_available:
+        all_day_sales_context = {
+            "total_unique_invoices_all_day": n_all_day_invoices,
+            "note": (
+                "Full-day invoice count. NOT used as the funnel's converted "
+                "denominator because most invoices occurred in hours without "
+                "session footage."
+            ),
+        }
+    else:
+        all_day_sales_context = {
+            "total_unique_invoices_all_day": 0,
+            "status": "not_applicable",
+            "reason": "No sales data available for this scope.",
+        }
+
+    drop_off = [
+        None,
+        round(1 - n_engaged / n_entered, 3) if n_entered else None,
+        round(1 - n_high_intent / max(n_engaged, 1), 3),
+        (round(1 - n_matched_invoices / max(n_high_intent, 1), 3)
+         if sales_available else None),
+    ]
+
+    confidence = "low"
+    if sales_available and session_hours and n_matched_invoices > 0:
+        # If we have at least one overlapping hour and some invoices matched, medium
+        confidence = "medium"
 
     return {
         "scope": store_id or "all_stores",
         "filter_staff_applied": filter_staff,
-        "funnel": funnel,
-        "drop_off_pct": [
-            None,
-            round(1 - n_engaged / n_entered, 3) if n_entered else None,
-            round(1 - n_high_intent / max(n_engaged, 1), 3),
-            round(1 - n_converted_proxy / max(n_high_intent, 1), 3),
-        ],
+        "observed_funnel": observed_funnel,
+        "all_day_sales_context": all_day_sales_context,
+        "drop_off_pct": drop_off,
+        "funnel_confidence": confidence,
+        "funnel_caveat": (
+            "Observed funnel is restricted to hours with session footage. "
+            "'converted' is a bucket-level proxy (invoices in overlapping hours), "
+            "NOT per-session attribution. See CHOICES.md for trade-off reasoning."
+        ),
         "pipeline_status": pipeline,
         "data_quality": sysq,
         "computed_at": datetime.now(timezone.utc).isoformat(),
