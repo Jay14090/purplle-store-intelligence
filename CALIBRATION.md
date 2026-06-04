@@ -1,6 +1,6 @@
 # CALIBRATION
 
-How to add a new camera to the system, or recalibrate an existing one for different footage.
+How to add a new store or a new camera to the system, or recalibrate an existing one for different footage.
 
 This is the doc to read if you're a reviewer running the system on unseen footage, or if you're swapping in a new camera in production.
 
@@ -16,9 +16,109 @@ Two things are per-camera-mount specific:
 
 The first two run automatically for every camera the pipeline processes, no calibration needed. The second two require a one-time YAML edit per camera, described below.
 
-## Adding a new camera, step by step
+## File layout for multi-store
 
-Let's say you have a new video file `data/videos/new_footage.mp4` from a camera you'll call `cam-07`.
+```
+configs/
+  stores.yaml                       # top-level registry
+  stores/
+    store-1/
+      profile.yaml                  # store info + sales CSV
+      cameras/
+        cam-01.yaml                 # one YAML per camera
+        cam-02.yaml
+        ...
+    store-2/
+      profile.yaml
+      cameras/
+        entry-1.yaml
+        ...
+```
+
+To add a NEW store, you create a `stores/<store-id>/` directory with a `profile.yaml` and a `cameras/` folder, and register it in `stores.yaml`. To add a NEW camera to an existing store, you create a YAML inside that store's `cameras/` directory and append its camera_id to the store's `profile.yaml`.
+
+## Adding a new STORE
+
+### Step 1: Register the store
+
+Edit `configs/stores.yaml` to add an entry:
+
+```yaml
+stores:
+  - store_id: "store-3"
+    profile_path: "stores/store-3/profile.yaml"
+    enabled: true
+    description: "New location - calibrated DD-MMM-YYYY"
+
+processing_order:
+  - store-1
+  - store-2
+  - store-3
+```
+
+### Step 2: Create the store profile
+
+```
+mkdir -p configs/stores/store-3/cameras
+```
+
+Then write `configs/stores/store-3/profile.yaml`:
+
+```yaml
+schema_version: "1.0"
+config_version: "store-3-profile-v1"
+
+store:
+  store_id: "store-3"
+  store_name: "Your Store Name Here"
+  internal_store_code: "INTERNAL-001"
+  city: "Bangalore"
+  timezone: "Asia/Kolkata"
+
+operating_hours:
+  open: "10:00"
+  close: "22:00"
+  off_hours_action: "log_only"
+
+sales:
+  csv_path: "/app/data/store_3/sales.csv"     # path inside container
+  columns:
+    invoice_id: "invoice_number"
+    order_id: "order_id"
+    timestamp_date: "order_date"
+    timestamp_time: "order_time"
+    salesperson_id: "salesperson_id"
+    salesperson_name: "salesperson_name"
+    amount: "total_amount"
+    store_id: "store_id"
+  date_format: "%d-%m-%Y"
+  time_format: "%H:%M:%S"
+
+cameras:
+  - cam-A
+  - cam-B
+
+processing_order:
+  - cam-A
+  - cam-B
+```
+
+If you have no sales CSV for this store, point `csv_path` at a file that does not exist (e.g. `/app/data/store_3/no_sales.csv`). The loader will return `csv_not_found` and skip silently. Conversion for this store will show as 0 with no error.
+
+The column mapping must match your CSV's actual column names. If your CSV uses Title Case headers ("Invoice Number"), use that; if snake_case ("invoice_number"), use that.
+
+`date_format` and `time_format` use Python strftime codes. Common ones:
+- `%d-%m-%Y` = "10-04-2026" (numeric month)
+- `%d-%b-%Y` = "10-Apr-2026" (abbreviated month name)
+- `%H:%M:%S` = "20:08:00" (24-hour clock)
+
+If the loader can't parse a row's date/time, that row is silently skipped. To diagnose, call `POST /internal/rebuild_derived` and watch the API log for `loaded N sales rows`.
+
+### Step 3: Add cameras (see next section)
+
+## Adding a new CAMERA
+
+Let's say you're adding `cam-A` to `store-3`, from video `data/store_3/cam_A.mp4`.
 
 ### Step 1: Get a representative frame
 
@@ -27,11 +127,11 @@ You need to see what the camera sees so you can draw the entry line and zones ov
 ```bash
 docker compose run --rm pipeline python -c "
 import cv2
-cap = cv2.VideoCapture('/app/data/videos/new_footage.mp4')
+cap = cv2.VideoCapture('/app/data/store_3/cam_A.mp4')
 total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
 cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
 ok, frame = cap.read()
-cv2.imwrite('/app/data/debug/cam-07_frame.png', frame)
+cv2.imwrite('/app/data/debug/cam_A_frame.png', frame)
 print('Frame saved.')
 print('Resolution:', frame.shape[1], 'x', frame.shape[0])
 "
@@ -51,17 +151,19 @@ Ask three questions:
 
 Be honest. If the doorway is partially obstructed, or you can only see a small slice of it, set `entry_counting.enabled: false` and use a different camera for entries.
 
+If you have two cameras pointed at the same doorway, ENABLE entry counting on ONLY ONE of them to avoid double-counting. Set `enabled: false` on the other and use it for zone tracking only, with a `reason` field like `"redundant_with_<other-cam-id>_for_same_doorway"`.
+
 ### Step 3: Find pixel coordinates for the entry line
 
-Open the frame PNG in any image viewer that shows pixel coordinates (Paint, GIMP, MS Paint, even just hovering in some browsers). Pick two points that span the doorway across the frame.
+Open the frame PNG in any image viewer that shows pixel coordinates (Paint, GIMP, MS Paint, even hovering in some browsers). Pick two points that span the doorway across the frame.
 
-Example: for our `cam-01`, the line is roughly horizontal across the bottom of the frame: `[200, 980]` to `[1500, 980]`. People entering the store walk from the doorway (frame bottom) into the store interior (frame top), so their footpoints move upward — that's `negative_y`.
+Example: for `store-1/cam-01`, the line is roughly horizontal across the bottom of the frame: `[200, 980]` to `[1500, 980]`. People entering the store walk from the doorway (frame bottom) into the store interior (frame top), so their footpoints move upward — that's `negative_y`.
 
 Rules of thumb:
 
 - Pick the line so people in motion through the doorway will cross it cleanly. Not at the very edge of the frame (you lose them too early) and not so far inside that they hover ambiguously near it.
 - Avoid lines that intersect heavy obstructions (display cases, mannequins) that the YOLO model might confuse with people.
-- `in_direction` is one of `negative_x`, `positive_x`, `negative_y`, `positive_y`, or `none`. Pick the direction a person walking INTO the store moves in the image. Negative_y = upward. Positive_x = rightward.
+- `in_direction` is one of `negative_x`, `positive_x`, `negative_y`, `positive_y`, or `none`. Pick the direction a person walking INTO the store moves in the image. negative_y = upward. positive_x = rightward.
 
 ### Step 4: Find pixel coordinates for zones
 
@@ -72,30 +174,30 @@ Tips:
 - Start with rectangles. Four points: top-left, top-right, bottom-right, bottom-left.
 - List smaller / more specific zones first in the YAML. If two zones overlap, the first one wins.
 - Cover only the floor area you care about. Don't bother painting the ceiling or distant background.
-- For each zone, pick a `type` from: `transit`, `browse`, `brand`, `checkout`, `staff`, `ignore`. This is metadata for the dashboard; the pipeline treats them all the same.
+- For each zone, pick a `type` from: `transit`, `browse`, `brand`, `checkout`, `staff`, `ignore`. This is metadata for the dashboard AND drives the actor classifier — zones of type `staff` count toward the staff-score heuristic.
 
 ### Step 5: Write the YAML
 
-Create `configs/cameras/cam-07.yaml`:
+Create `configs/stores/store-3/cameras/cam-A.yaml`:
 
 ```yaml
 schema_version: "1.0"
-config_version: "cam-07-v1"
+config_version: "cam-A-v1"
 
-camera_id: "cam-07"
-store_id: "brigade-bangalore"
+camera_id: "cam-A"
+store_id: "store-3"
 camera_role: "describe-the-mount-and-view"
-description: "human-readable: where it's mounted and what it sees"
+description: "Human-readable: where it's mounted and what it sees"
 
 calibration:
   coordinate_space: "original_frame"
-  image_width: 1920          # ← from step 1
-  image_height: 1080
+  image_width: 1920          # match cv2.CAP_PROP_FRAME_WIDTH
+  image_height: 1080         # match cv2.CAP_PROP_FRAME_HEIGHT
 
 video:
-  path: "/app/data/videos/new_footage.mp4"
-  source_fps: 30             # check with ffprobe or the cap.get(cv2.CAP_PROP_FPS) above
-  process_every_n_frames: 3  # process every 3rd frame; trade-off between speed and recall
+  path: "/app/data/store_3/cam_A.mp4"
+  source_fps: 25
+  process_every_n_frames: 3
 
 frame_quality:
   min_brightness: 20
@@ -109,243 +211,120 @@ capabilities:
     enabled: true
 
   entry_counting:
-    # If this camera sees the doorway cleanly:
     enabled: true
-    line_id: "entry-main"
+    line_id: "entry-doorway"
     points:
-      - [200, 980]    # ← from step 3
-      - [1500, 980]
+      - [200, 980]
+      - [1700, 980]
     direction: "negative_y"
-    # If it doesn't, instead:
-    # enabled: false
-    # reason: "doorway not visible from this angle"
 
   zone_tracking:
     enabled: true
     zones:
-      - zone_id: "skincare-left"
+      - zone_id: "skincare-shelf"
         type: "brand"
         polygon:
-          - [50, 700]      # ← from step 4
+          - [50, 700]
           - [650, 700]
           - [650, 980]
           - [50, 980]
-      # ...more zones
+
+      - zone_id: "checkout-area"
+        type: "checkout"
+        polygon:
+          - [1200, 700]
+          - [1700, 700]
+          - [1700, 1080]
+          - [1200, 1080]
 
   transaction_correlation:
-    enabled: false       # set true if this camera sees the counter
-    reason: "no counter visible"
+    enabled: false
+    reason: "this camera does not see the cash counter"
 
 privacy_masks: []
 ```
 
-### Step 6: Register the camera in the store profile
+If a capability is disabled, you MUST include a `reason` field. This shows up in `/config/capabilities` so reviewers can see WHY a capability is off (e.g. "redundant_with_other_camera" or "doorway_obstructed").
 
-Open `configs/store_profile.yaml`. Add `"cam-07"` to the `cameras` list. Optionally add it to `processing_order` in the position you want it processed.
+### Step 6: Add the camera to the store's profile
+
+Edit `configs/stores/store-3/profile.yaml`:
 
 ```yaml
 cameras:
-  - cam-01
-  - cam-02
-  - cam-03
-  - cam-05
-  - cam-07          # ← new
+  - cam-A
+  - cam-B
 
 processing_order:
-  - cam-01
-  - cam-02
-  - cam-03
-  - cam-05
-  - cam-07          # ← new
+  - cam-A
+  - cam-B
 ```
 
-### Step 7: Validate the config
+### Step 7: Validate and run
 
-The API validates everything on startup. The simplest validation is to bring it up:
+Pydantic validates every YAML on API startup. If anything is wrong, the API logs the exact field that failed:
 
 ```bash
 docker compose up api
+# Watch for: "[startup] CONFIG LOAD FAILED" with field-level details
 ```
 
-Watch for `[startup] Loaded configs. Version stamp: ...`. If something's wrong, you'll see a clear Pydantic error like:
+Common issues:
+- Entry-line point outside image bounds (your image_width/height doesn't match the actual video)
+- Zone polygon has < 3 vertices
+- Two zones in the same camera with the same zone_id
+- `entry_counting.enabled: true` but no `points`, or `direction` missing
 
-```
-[startup] CONFIG LOAD FAILED:
-cam-07.yaml validation failed:
-1 validation error for CameraConfig
-  zone 'skincare-left' polygon vertex 0 (50,700) is outside image bounds 1280x720
-```
-
-Fix and reload.
-
-Common validation errors:
-
-- `points outside image bounds` — you used a coordinate larger than `image_width` or `image_height`.
-- `polygon must have at least 3 vertices` — typo, you only listed 2.
-- `entry_counting.enabled=true requires a direction` — you forgot `direction: ...`.
-- `camera_id 'cam-07' does not match filename-derived id` — `camera_id` in the YAML must equal the filename minus `.yaml`.
-
-### Step 8: Run the pipeline on the new camera
+If the config loads cleanly, run the pipeline scoped to that store:
 
 ```bash
-docker compose run --rm -e PIPELINE_ONLY_CAMERA=cam-07 pipeline
+docker compose run --rm -e STORE_IDS=store-3 pipeline
 ```
 
-This processes just `cam-07`. Watch the live counters. After it finishes you'll see a summary line like:
-
-```
-Summary: detections=4612, unique_tracks=42, entries=11, zone_enters=42
-```
-
-If `unique_tracks=0`, the model isn't detecting anyone — check video file path, frame brightness, or try a larger YOLO variant. If `entries=0` but you can see people walking through, your line is in the wrong place — re-do step 3 and look at the visualization in step 9.
-
-### Step 9: Visualize the calibration (recommended)
-
-Sanity-check that your line and zones are where you think they are. Use the included `visualize_zones.py` (or equivalent — run it with the camera ID):
+Then check the per-store metrics:
 
 ```bash
-docker compose run --rm pipeline python -c "
-import cv2, yaml, sys
-sys.path.insert(0, '/app')
-cfg = yaml.safe_load(open('/app/configs/cameras/cam-07.yaml'))
-cap = cv2.VideoCapture(cfg['video']['path'])
-total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
-cap.set(cv2.CAP_PROP_POS_FRAMES, total // 2)
-ok, frame = cap.read()
-caps = cfg['capabilities']
-
-# Draw entry line in red
-if caps['entry_counting']['enabled']:
-    pts = caps['entry_counting']['points']
-    cv2.line(frame, tuple(pts[0]), tuple(pts[1]), (0, 0, 255), 4)
-    cv2.putText(frame, 'ENTRY LINE', (pts[0][0], pts[0][1] - 10),
-                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-
-# Draw zones in green
-if caps['zone_tracking']['enabled']:
-    import numpy as np
-    for z in caps['zone_tracking']['zones']:
-        poly = np.array(z['polygon'], dtype=np.int32)
-        cv2.polylines(frame, [poly], True, (0, 255, 0), 2)
-        cx = int(sum(p[0] for p in z['polygon']) / len(z['polygon']))
-        cy = int(sum(p[1] for p in z['polygon']) / len(z['polygon']))
-        cv2.putText(frame, z['zone_id'], (cx-50, cy),
-                    cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 255, 0), 2)
-
-cv2.imwrite('/app/data/debug/cam-07_calibration_overlay.png', frame)
-print('Saved overlay.')
-"
+curl http://localhost:8000/metrics?store_id=store-3
+curl http://localhost:8000/config/capabilities?store_id=store-3
+curl http://localhost:8000/actors?store_id=store-3
 ```
 
-Open `data/debug/cam-07_calibration_overlay.png`. The red line should sit cleanly across the doorway. The green polygons should cover the product areas you care about. If they don't, edit the YAML and re-run.
+### Step 8: Iterate
 
-### Step 10: Restart the API and verify
+It's normal to recalibrate a few times. Look at:
+
+- `entries_counted` in `/metrics` — does the number match your eyeball count of doorway crossings?
+- `/metrics/zones` — do the busy zones match what you'd expect from watching the video?
+- `/actors/sessions` — are short tracks getting labeled "unknown"? Are obviously-staff tracks getting labeled "customer"?
+
+If the entry line is missing entries, move it. If a zone is too big and capturing the corridor, shrink it. Each YAML change is fast — just rebuild derived tables:
 
 ```bash
-docker compose down
-docker compose up api
+curl -X POST http://localhost:8000/internal/rebuild_derived
 ```
 
-Hit `http://localhost:8000/config/capabilities`. Your new camera should appear in `per_camera` with the capabilities you enabled. If you turned on `entry_counting`, it should be in `cameras_calibrated_for_entry_counting`.
+(You only need to re-run the pipeline if you change the entry line or zones THEMSELVES, since those affect the events that are written. Threshold and weight changes don't require re-running the pipeline.)
 
-Hit `http://localhost:8000/metrics`. The detection_metrics totals should now include cam-07's detections. If you have entry counting on, footfall should incorporate cam-07's entries.
+## Bumping a config_version
 
-## What to do if you don't have time to calibrate properly
+Every YAML has a `config_version` string. Bump it whenever you make a substantive calibration change (`cam-A-v1` -> `cam-A-v2`). This version gets stamped into every event the pipeline emits, so the DB is auditable: you can always tell which config produced which event.
 
-You can still add a camera with `entry_counting` and `zone_tracking` both disabled. The pipeline will run detection + tracking and emit a `camera.summary` event with the totals. You'll see the camera in `per_camera_summaries` in the /metrics response but it won't contribute to footfall or zone counts.
+Trivial changes (typos in description, comment edits) don't need a version bump. But moving the entry line, changing zone polygons, or changing direction — bump it.
 
-Minimal valid YAML for a "no calibration yet" camera:
+## A common pitfall: video path
 
-```yaml
-schema_version: "1.0"
-config_version: "cam-99-v0"
-camera_id: "cam-99"
-store_id: "brigade-bangalore"
-camera_role: "uncalibrated"
-description: "raw detection only"
+The `video.path` field is the path INSIDE the container, not your host filesystem. The default mount is `/app/data` <-> your project's `data/` folder. So if your video is at:
 
-calibration:
-  coordinate_space: "original_frame"
-  image_width: 1920
-  image_height: 1080
-
-video:
-  path: "/app/data/videos/whatever.mp4"
-  source_fps: 30
-  process_every_n_frames: 3
-
-frame_quality:
-  min_brightness: 20
-  max_brightness: 240
-  blur_threshold: 50.0
-
-capabilities:
-  detection:                  { enabled: true }
-  tracking:                   { enabled: true }
-  entry_counting:
-    enabled: false
-    reason: "not yet calibrated"
-  zone_tracking:
-    enabled: false
-    reason: "not yet calibrated"
-  transaction_correlation:
-    enabled: false
-    reason: "n/a"
-
-privacy_masks: []
+```
+D:\study stuff\purplle-store-intelligence\data\store_3\cam_A.mp4
 ```
 
-This is the path to take if you're testing the system on new footage and just want to see it produce input-dependent metrics without spending 10 minutes on calibration first. The API will report `data_quality.entry_counting_enabled: false` for that camera and the system stays honest about what it's measuring.
+The path in the YAML is:
 
-## Recalibrating an existing camera
-
-If the camera mount moved, lighting changed dramatically, or zones need adjustment:
-
-1. Re-do steps 1-4 with a fresh frame.
-2. Edit the existing YAML in place (don't create a new file). Bump the `config_version` (e.g. `cam-01-v3` → `cam-01-v4`).
-3. Re-run the pipeline on that camera. Old events from the previous config remain in the DB stamped with the old `config_version`; new events get the new version stamp.
-
-To start truly fresh:
-
-```bash
-docker compose down
-rm data/store.db
-docker compose run --rm pipeline python shared/init_db.py
-docker compose run --rm pipeline
+```
+/app/data/store_3/cam_A.mp4
 ```
 
-## Common gotchas
+(Forward slashes; `/app/data` prefix; under store_3 subdirectory.)
 
-**The line is in the right place but no entries are counted.** Check `in_direction`. It's the direction a person ENTERING the store moves in. If your line is horizontal at the bottom of the frame and people walk upward into the store, `in_direction: negative_y`. If they walk down into the store, `positive_y`. If sideways, `negative_x` or `positive_x`. If unsure, run the pipeline once with `negative_y`, look at the events, and if entries and exits are swapped, flip it.
-
-**Way too many entries are counted.** Probably the `hysteresis_frames` is too low for a noisy track. Or the line is in a busy area where people loiter and bbox jitter pushes them across repeatedly. Move the line to a clearer spot, or increase `hysteresis_frames` in `thresholds.yaml` (default 3 → try 5).
-
-**Zones never fire.** Most likely the polygon doesn't actually cover where people's feet land. Run the visualization in step 9 with a few detected boxes drawn on top. Footpoints in the system are at the **bottom-center of the bbox**, not the centroid. If your zone is at chest height in the image, footpoints won't fall inside.
-
-**Pipeline crashes with "video not found".** Check `video.path` in the YAML. The path is the path *inside the container*, which is `/app/data/...`. Files in `data/videos/` on your host are mounted at `/app/data/videos/` in the container.
-
-**Numbers don't change between runs.** Pipeline is idempotent — re-running on the same video produces the same events (the `replay_key` UNIQUE constraint silently no-ops duplicates). To see numbers change, change the input (different video) or change the config (different line position, different conf threshold, etc.).
-
-## Reference: thresholds you can tune without recalibrating
-
-These live in `configs/thresholds.yaml` and apply to all cameras:
-
-```yaml
-line_crossing:
-  hysteresis_frames: 3          # consecutive frames on new side before firing
-  min_track_age_frames: 5       # ignore tracks younger than this
-  cooldown_seconds: 2.0         # min seconds between events for same track
-
-sessions:
-  engagement_dwell_seconds: 30  # dwell threshold for "engaged" funnel stage
-  high_intent_min_zones: 2      # zones visited for "high intent" stage
-  session_close_seconds: 30     # how long after last activity to close a session
-
-anomalies:
-  footfall_zscore_threshold: 2.0
-  min_hourly_footfall_for_conversion: 5
-  conversion_drop_pct: 0.3
-  long_dwell_no_zones_seconds: 600
-```
-
-Tweaks here don't need a pipeline re-run. Just edit, restart the API (which auto-rebuilds derived tables), and the new thresholds apply immediately to sessions/anomalies.
+If the pipeline says `[ERROR] Video file not found`, double-check this path.
