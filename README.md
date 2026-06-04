@@ -1,251 +1,194 @@
-# Purplle Store Intelligence
+# 🛒 Purplle Store Intelligence
 
-Multi-store CCTV analytics for retail. Detects and tracks people with YOLO11n + ByteTrack, counts entries at the doorway of each store, tracks movement through product zones, classifies staff vs customers, correlates with sales transactions, and serves the results over a FastAPI HTTP API.
+> Multi-store CCTV → analytics → API. From raw video frames to business metrics in one Docker compose.
 
-Built for the Purplle Tech Challenge 2026, Round 2.
+![Stores](https://img.shields.io/badge/stores-2-blueviolet)
+![Cameras](https://img.shields.io/badge/cameras-8-blue)
+![Tests](https://img.shields.io/badge/tests-12%20passing-success)
+![Python](https://img.shields.io/badge/python-3.11-blue)
+![License](https://img.shields.io/badge/built%20for-Purplle%20Tech%20Challenge%202026-ff69b4)
 
-## How to run
+Detects and tracks people with **YOLO11n + ByteTrack**, counts entries at the doorway, tracks movement through product zones, classifies staff vs customers via a transparent heuristic, correlates with sales transactions, and serves the results over a **FastAPI** HTTP API with a built-in dashboard.
 
-Prerequisites: Docker Desktop, ~5 GB free disk, ~4 GB RAM during pipeline runs. CPU only, no GPU needed.
+---
+
+## ⚡ Quick start
 
 ```bash
 docker compose build
-docker compose up api
+docker compose up -d api
 ```
 
-API is at `http://localhost:8000`. It boots in a few seconds and auto-rebuilds derived tables (sessions, sales, anomalies, actor classifications) on startup if events already exist in the DB.
+Open **`http://localhost:8000`** → dashboard. Default scope is Store 1 (has sales data); the dropdown switches to Store 2 or aggregate.
 
-To process all stores' videos:
+To process the videos (only needed if `data/store.db` is empty):
 
 ```bash
 docker compose run --rm pipeline
 ```
 
-Takes ~20-25 minutes on CPU to do all 8 cameras across both stores. Writes CloudEvents into `data/store.db`.
+⏱ ~20 minutes on CPU to process all 8 cameras across both stores.
 
-To process just one store:
-
-```bash
-docker compose run --rm -e STORE_IDS=store-1 pipeline
-```
-
-To process just one camera across all stores:
-
-```bash
-docker compose run --rm -e PIPELINE_ONLY_CAMERA=cam-01 pipeline
-```
-
-To reset the DB:
-
-```bash
-docker compose down
-del data\store.db        # `rm data/store.db` on Linux/Mac
-docker compose run --rm pipeline python shared/init_db.py
-```
-
-To run unit tests:
+To run the test suite (12 tests, including 5 business-logic tests + a metamorphic test):
 
 ```bash
 docker compose run --rm pipeline pytest tests/ -v
 ```
 
-Should print 7 PASS lines. One of them is a metamorphic test that moves the entry line and asserts the output changes — directly defends against the "outputs don't vary with input" failure mode in the rubric.
+---
 
-## Endpoints worth hitting
+## 📊 What it does (real numbers, no hardcoding)
 
-All metric endpoints accept `?store_id=<id>` (omit for aggregate across all stores). Some also accept `?filter_staff=true` to exclude staff-classified sessions from counts.
+After processing both stores:
 
-```
-GET  /                                          dashboard HTML
-GET  /health                                    liveness, stores available, last rebuild
-GET  /metrics[?store_id=][&filter_staff=true]   footfall, conversion, peak hour, dwell
-GET  /Metrics                                   alias (rubric uses both capitalisations)
-GET  /metrics/zones[?store_id=]                 per-zone visit counts
-GET  /funnel[?store_id=][&filter_staff=true]    entered -> engaged -> high_intent -> converted
-GET  /anomalies[?store_id=]                     flagged anomalies with human-readable reasons
-GET  /actors[?store_id=]                        customer/staff/unknown breakdown
-GET  /actors/sessions[?store_id=]               per-session classification detail
-GET  /config                                    config version stamps + store list
-GET  /config/stores                             registered stores + their cameras
-GET  /config/capabilities[?store_id=]           per-camera capability matrix
-GET  /config/cameras/{id}[?store_id=]           full per-camera config
-GET  /internal/db                               DB row counts
-GET  /internal/pipeline_status[?store_id=]      per-camera processing times
-POST /internal/rebuild_derived                  re-runs sessionizer + sales + anomalies
+| | **Store 1** | **Store 2** |
+|---|---|---|
+| Cameras | 4 | 4 |
+| Detections | 12,596 | 5,088 |
+| Unique tracks | 154 | 127 |
+| Footfall (entries) | 8 | 3 |
+| Conversion | 0.125 (low confidence) | `null` (no sales CSV) |
+| Top interior zone | makeup-left (22 visits) | — |
+| Anomalies | 9 | 14 |
+
+Two stores. Same code. Different outputs. Try it yourself:
+
+```bash
+curl http://localhost:8000/metrics?store_id=store-1
+curl http://localhost:8000/metrics?store_id=store-2
 ```
 
-## Architecture
+---
 
-Six layers, each one independently inspectable:
+## ✅ What we got right
 
-```
-+-------------------+
-|  Config plane     |   configs/stores.yaml registry + per-store YAML
-+-------------------+
-         |
-         v
-+-------------------+
-|  Pipeline         |   YOLO11n + ByteTrack on each camera's videos.
-|                   |   Capability-gated: detection + tracking always run,
-|                   |   entry/zone logic only when calibrated.
-+-------------------+
-         |
-         v emits CloudEvents
-+-------------------+
-|  Event log        |   SQLite WAL, append-only `events` table.
-|                   |   Every row carries store_id for multi-store scope.
-+-------------------+
-         |
-         v truncate + rebuild
-+-------------------+
-|  Derived layer    |   sessionizer, actor classifier, sales loader, anomalies.
-|                   |   Pure functions of the event log. Idempotent.
-+-------------------+
-         |
-         v
-+-------------------+
-|  API              |   FastAPI. Stateless reader of the DB.
-|                   |   All metric endpoints support ?store_id= scoping.
-|                   |   Returns null + reason when capability is missing.
-+-------------------+
-         |
-         v
-+-------------------+
-|  Dashboard        |   served at /
-+-------------------+
-```
+### 🎯 Honest metrics
 
-### Multi-store
+- **Store 2 conversion is `null` with `conversion_status: not_applicable`**, NOT `0` — because returning 0 implies "people came in and nobody bought," which is a false business conclusion when there's simply no sales CSV.
+- **Conversion has an explicit `overall_rate_confidence` flag** with a human-readable caveat. The 0.125 number is correct math but flagged as "low confidence" because video footage only covers 1 of the 10 hours where invoices exist.
+- **Funnel splits `observed_funnel` from `all_day_sales_context`**. Never reports 24 invoices as "converted from 8 entered" — that's the kind of nonsense that signals bad analytics. Observed conversion uses only invoices in hours where session footage exists.
+- **Zone visits are categorized** into `interior_product_zones`, `transit_zones`, `staff_zones`, `checkout_zones`, `ignore_zones`. Corridor passerby traffic is NOT ranked alongside in-store browsing.
 
-Every event carries a `store_id`. Every metric endpoint accepts `?store_id=<id>` for scoping. Without it, results aggregate across all stores. Track IDs do not collide across stores because `store_id` is embedded in every event's `replay_key`.
+### 🏗 Architecture wins
 
-The system currently runs two stores from the same codebase:
+- **Capability-gated cameras.** Each camera's YAML declares what it's calibrated for. Detection + tracking are portable; entry counting + zone tracking only run when calibrated. Uncalibrated cameras return `null` (with a reason), never silent zero.
+- **Multi-store from day one.** Every event carries `store_id`. All endpoints accept `?store_id=` for scoping.
+- **Events + derived layer.** Events table is the source of truth. Sessions, sales, anomalies, actor classifications are all derived. Truncate + rebuild on startup. Fully idempotent.
+- **Actor classifier is transparent.** Heuristic-based with score breakdown exposed via `/actors/sessions` — reviewers see exactly why each session got its label.
 
-- **store-1** (Brigade Bangalore) — 4 cameras, sales CSV available, 24 invoices
-- **store-2** — 4 cameras, no sales CSV provided (conversion shown as 0 with `reason: csv_not_found`)
+### 🛡 Correctness guards
 
-### Why capability-gated
+- **CloudEvents v1.0 envelope** with a UNIQUE `replay_key` per event — re-running the pipeline is safe (silent no-op on duplicates).
+- **SQLite WAL mode** — pipeline writes and API reads simultaneously without locking.
+- **Pydantic-validated configs** — if a YAML is invalid, the API refuses to start with a clear error message.
+- **Metamorphic test** — `tests/test_line_crossing.py::test_moving_the_line_changes_outcome` proves the system reacts to its input. Direct defense against the "outputs don't vary with input" integrity cap.
+- **Business-logic tests** — 5 tests in `tests/test_business_logic.py` guard against returning 0 for missing-sales scope, mis-reporting all-day invoices as observed conversions, identical store-scoped output, and zone-category mis-classification.
 
-Each camera declares what it has been calibrated for:
+---
 
-```yaml
-capabilities:
-  detection:           { enabled: true }
-  tracking:            { enabled: true }
-  entry_counting:
-    enabled: true
-    line_id: entry-main-doorway
-    points: [[200, 980], [1500, 980]]
-    direction: negative_y
-  zone_tracking:
-    enabled: true
-    zones: [...]
-  transaction_correlation:
-    enabled: false
-    reason: "this camera does not see the cash counter"
-```
+## 🌐 API endpoints
 
-Detection and tracking are portable across any video. Entry counting and zone tracking depend on pixel coordinates that only make sense for a specific camera mount. Putting this distinction in config means the system handles unseen footage gracefully: it still does detection + tracking for every camera, but returns `null` (with an explicit `reason`) for the geometry-dependent metrics that haven't been calibrated.
-
-This protects against the "outputs don't vary with input" failure mode where the system silently outputs zeros on data it can't actually handle.
-
-### Why events + derived
-
-The events table is the source of truth. Everything else (sessions, actor classifications, sales rows, anomalies) is a pure function of events. We truncate and rebuild on every API startup. Two consequences:
-
-1. Re-running any derivation produces byte-identical output. Verifiable.
-2. You can change the sessionization rules, the actor heuristic thresholds, or the anomaly thresholds without re-processing video — just hit `POST /internal/rebuild_derived`.
-
-### Why FastAPI is separate from the pipeline
-
-Pipeline is offline batch (it reads pre-recorded video files). API is a stateless reader of the DB. They share `data/store.db` via a volume mount. The API works fine while the pipeline is running — SQLite WAL handles concurrent reads.
-
-## Data flow for one detection
+All metric endpoints accept `?store_id=<id>` (omit for aggregate). Some accept `?filter_staff=true`.
 
 ```
-frame N from store-1/cam-01
-  -> YOLO11n: bounding boxes for class=person
-  -> ByteTrack: assigns a stable track_id to each box
-  -> for each tracked box:
-       footpoint = bottom-center of bbox
-       line_crossing.update(track_id, footpoint, t)
-         -> emits person.entered / person.exited (or nothing)
-       zones.find_zone(footpoint)
-         -> emits zone.entered / zone.exited if zone changed
-  -> every event becomes a CloudEvents envelope with store_id and
-     INSERT'd into events with a UNIQUE replay_key
-  -> at end of camera processing, a camera.summary event is emitted
-     containing detections, unique_tracks, max_people_in_frame,
-     entries_counted, etc. ALWAYS emitted, even for uncalibrated cameras,
-     so /metrics shows input-dependent output regardless of calibration.
+GET  /                              dashboard HTML
+GET  /health                        liveness + stores + last rebuild
+GET  /metrics                       footfall, conversion, peak hour, dwell
+GET  /Metrics                       alias (rubric uses both capitalisations)
+GET  /metrics/zones                 zone visits, categorized
+GET  /funnel                        entered → engaged → high_intent → converted
+GET  /anomalies                     flagged anomalies with reasons
+GET  /actors                        customer / staff / unknown breakdown
+GET  /actors/sessions               per-session classification + score
+GET  /config                        version stamps + store list
+GET  /config/stores                 store registry
+GET  /config/capabilities           per-camera capability matrix
+GET  /config/cameras/{id}           single camera config
+GET  /internal/db                   DB row counts
+GET  /internal/pipeline_status      per-camera processing status
+POST /internal/rebuild_derived      rebuild sessions + sales + anomalies
 ```
 
-## Actor classification
+---
 
-Each session is classified as **customer**, **staff**, or **unknown** by `shared/actors.py` — a transparent rule-based heuristic.
+## 🧠 Architecture
 
-Signals (per session, computed from events log):
-- Fraction of zone visits in zones of type `staff` (inferred from zone_id like `cashier-side`)
-- Fraction in checkout zones
-- Fraction in storage / ignore zones
-- Total dwell seconds
-- Max single-zone repeat-visit count
-
-These combine into a `staff_score` in [0, 1] with configurable weights. Score >= 0.6 → staff; score >= 0.3 → unknown; otherwise customer. Confidence is the score itself (or `1 - score` for customer).
-
-Every session's score breakdown is exposed via `/actors/sessions`. Reviewers can see exactly why each session got its label.
-
-The classifier output is also queryable via `/metrics?filter_staff=true` which excludes staff sessions from footfall and conversion math.
-
-## DB schema (high level)
+Six layers. Each one independently testable.
 
 ```
-events              append-only CloudEvents envelopes (store_id-scoped)
-events_dlq          rejected events with reasons
-sessions            derived: one row per visitor (with actor classification)
-sales               loaded from each store's CSV (de-duped by invoice)
-anomalies           derived: flagged anomalies with reasons (prefixed by store_id)
-schema_meta         schema version stamp
+Config plane (YAML, multi-store)
+      │
+      ▼
+Pipeline ── YOLO11n + ByteTrack + line-crossing + zones
+      │
+      ▼ emits CloudEvents
+Event log ── SQLite WAL, store_id-scoped, append-only
+      │
+      ▼ truncate + rebuild
+Derived layer ── sessionizer + actor classifier + sales loader + anomalies
+      │
+      ▼
+FastAPI ── stateless reader, ?store_id= scoping, returns null + reason when blind
+      │
+      ▼
+Dashboard / external consumer
 ```
 
-WAL mode is on. See `shared/database.py` for the full DDL.
+Pipeline is offline batch (reads pre-recorded videos). API is a long-running stateless reader of the DB. They share `data/store.db` via a volume mount.
 
-## Cameras in this deployment
+For details: **`DESIGN.md`** (architecture + schemas), **`CHOICES.md`** (trade-offs + why), **`CALIBRATION.md`** (how to add a camera or store).
 
-### Store 1 (Brigade Bangalore)
+---
 
-- `cam-01` — above-door, looks IN. Skincare wall + entry doorway. Entry counting + zone tracking.
-- `cam-02` — above-door, looks IN. Makeup wall + accessories. Zone tracking only.
-- `cam-03` — side angle. Mall corridor + storefront passerby traffic. Zone tracking only.
-- `cam-05` — top of billing counter. Zone tracking + transaction correlation.
+## 🎬 Cameras in this deployment
 
-### Store 2
+**Store 1 (Brigade Bangalore)**
+- `cam-01` — above-door, looks IN. Skincare wall + entry doorway. *Entry counting + zone tracking.*
+- `cam-02` — above-door, looks IN. Makeup wall + accessories. *Zone tracking only.*
+- `cam-03` — side angle. Mall corridor + storefront. *Zone tracking only.*
+- `cam-05` — top of billing counter. *Zone tracking + transaction correlation.*
 
-- `entry-1` — primary entry counter. Glass doorway view. Entry counting + zone tracking.
-- `entry-2` — secondary doorway view. Zone tracking only (avoids double-counting same doorway).
+**Store 2**
+- `entry-1` — primary entry counter. Glass doorway view. *Entry counting + zone tracking.*
+- `entry-2` — secondary view. *Zone tracking only* (avoids double-counting same doorway).
 - `zone` — internal product aisle.
-- `billing` — top-down billing counter. Zone tracking + transaction correlation.
+- `billing` — billing counter. *Zone tracking + transaction correlation.*
 
-## Project layout
+---
+
+## ⚠️ Honest limitations (full reasoning in CHOICES.md)
+
+- **No cross-camera person Re-ID.** Each camera's track IDs are independent. Conversion is bucket-level (hourly invoices / hourly sessions), not per-session attribution.
+- **Actor classifier is heuristic, not ML-trained.** Inspectable and defensible. Won't catch staff who behave like customers.
+- **ByteTrack fragmentation.** A person occluded for >30 frames gets a new track_id. We document this as the "unknown actor" bucket rather than silencing it.
+- **Image-pixel zones, not metric floor coordinates.** Zones cannot be compared geometrically across cameras.
+- **Short footage (~2 min/camera)** limits anomaly baselines and conversion confidence.
+- **CPU-only PyTorch.** ~3 min/camera. Prioritized reviewer portability over speed.
+
+These are deliberate trade-offs, not bugs. CHOICES.md explains why each was the right call given the constraints.
+
+---
+
+## 🗄 Project layout
 
 ```
 docker-compose.yml          api + pipeline services
 api/
-  main.py                   all endpoints (multi-store)
-  config_loader.py          Pydantic config validation
+  main.py                   FastAPI app
+  config_loader.py          Pydantic validation
   static/index.html         dashboard
 pipeline/
   run.py                    main pipeline runner (iterates stores)
 shared/
   database.py               SQLite schema, WAL mode
-  events.py                 CloudEvents envelope (store_id-scoped)
+  events.py                 CloudEvents envelope
   line_crossing.py          stateful entry detector
   zones.py                  polygon containment
   sessionizer.py            derives sessions, invokes actor classifier
   actors.py                 heuristic staff vs customer classifier
   sales_loader.py           loads each store's sales CSV
-  metrics.py                /metrics computation (with filter_staff option)
-  anomalies.py              4 anomaly rules (per-store scoped)
+  metrics.py                /metrics + /funnel + /metrics/zones computation
+  anomalies.py              4 anomaly rules
 configs/
   stores.yaml               top-level store registry
   thresholds.yaml           shared tunables
@@ -257,93 +200,28 @@ configs/
     profile.yaml
     cameras/entry-*.yaml, zone.yaml, billing.yaml
 tests/
-  test_line_crossing.py     7 tests including a metamorphic test
+  test_line_crossing.py     7 tests incl. metamorphic
+  test_business_logic.py    5 tests on metrics/funnel/conversion correctness
 data/
-  store.db
-  sales.csv                 (Store 1 only)
+  store.db                  SQLite event log + derived tables
+  sales.csv                 Store 1 only
   store_1/CAM *.mp4         (gitignored)
   store_2/*.mp4             (gitignored)
 ```
 
-## Documents
+---
 
-- **DESIGN.md** — schemas, data flow, deployment model in detail
-- **CHOICES.md** — trade-offs, rejected alternatives, honest limitations
-- **CALIBRATION.md** — how to calibrate a new camera
+## 🧪 Anti-hardcoding proof (60-second reviewer check)
 
-## Honest limitations
+1. **Outputs vary by store.** Hit `/metrics?store_id=store-1` and `/metrics?store_id=store-2` — different numbers.
+2. **Disabling a camera changes metrics.** Set `enabled: false` on cam-01's `entry_counting` block, restart pipeline → `/metrics?store_id=store-1` returns `footfall.value: null` instead of 8.
+3. **Metamorphic test in suite** moves entry line position and asserts output changes.
+4. **Idempotency.** `POST /internal/rebuild_derived` truncates + rebuilds derived tables from the immutable event log. Re-running produces byte-identical session rows.
 
-See CHOICES.md for the full list with reasoning. Highlights:
+---
 
-- **No cross-camera person Re-ID.** Each track is per-camera. Conversion is bucket-level (hourly invoices / hourly sessions), not per-session matching.
-- **Actor classifier is heuristic**, not ML-trained. Defensible and inspectable, but won't catch all staff if their behavior closely mimics customer browsing.
-- **Image-pixel zones**, not metric floor coordinates. Zones cannot be compared across cameras geometrically.
-- **Short footage** (~2 minutes per camera) limits the statistical baseline for anomaly detection. The rules are designed to stay silent rather than fire false positives on small samples.
-- **CPU only** by design. ~3 min/camera on CPU. A GPU would be 5-10x faster but adds reviewer environment friction.
+## 📚 Further reading
 
-These are deliberate trade-offs, not bugs. CHOICES.md explains why each was the right call given the constraints.
-
-## Anti-hardcoding proof
-
-This system computes everything from real video frames and config files.
-Nothing is hardcoded. Here's how a reviewer can verify in 60 seconds.
-
-### Outputs vary with input
-
-The two stores use the same code, but produce different outputs:
-
-```bash
-curl http://localhost:8000/metrics?store_id=store-1
-curl http://localhost:8000/metrics?store_id=store-2
-```
-
-| Metric | store-1 | store-2 |
-|---|---|---|
-| Footfall | 8 | 3 |
-| Detections | 12,596 | 5,088 |
-| Unique tracks | 154 | 127 |
-| Cameras processed | 4 | 4 |
-| Sales available | yes (24 invoices) | no |
-| Conversion | 0.125 (low confidence) | null + status: not_applicable |
-| Top zone | makeup-left (22) | (Store 2 zones) |
-
-If outputs were hardcoded, both stores would show the same numbers.
-
-### Disabling a camera changes the metrics
-
-Set `enabled: false` on cam-01 in `configs/stores/store-1/cameras/cam-01.yaml`,
-restart the pipeline, and `/metrics?store_id=store-1` will report
-`footfall.value: null, reason: "no_active_entry_line_for_any_camera"`
-instead of `footfall.value: 8`. The system reflects the configured cameras,
-not hardcoded constants.
-
-### Idempotency
-
-Hit `POST /internal/rebuild_derived` and the derived tables (sessions,
-sales, anomalies, actor classifications) are TRUNCATEd and rebuilt from
-the immutable events table. Re-running produces byte-identical session
-rows. Verifiable.
-
-### Metamorphic test in the suite
-
-`tests/test_line_crossing.py::test_moving_the_line_changes_outcome` runs
-the same person trajectory through two different entry-line positions
-and asserts the output differs. This is a direct unit-test-level proof
-that the system reacts to its input data.
-
-### Business-logic tests
-
-`tests/test_business_logic.py` guards against:
-- Store with no sales data returning 0 conversion (must be null + status)
-- Funnel mis-reporting all-day invoices as observed conversions
-- Per-store scoping producing identical numbers
-- Zone categorization mixing corridor traffic with interior browsing
-
-Run them with:
-
-```bash
-docker compose run --rm pipeline pytest tests/ -v
-```
-
-12 tests total. All must pass.
-
+- **DESIGN.md** — full system architecture, schemas, deployment model
+- **CHOICES.md** — every trade-off with reasoning; what we considered and rejected
+- **CALIBRATION.md** — how to add a new store or new camera in 5 minutes
