@@ -1,6 +1,6 @@
 ﻿"""
 Business-metrics computation. Multi-store.
-All queries accept an optional store_id filter.
+All queries accept optional store_id and filter_staff parameters.
 """
 import json
 import sqlite3
@@ -135,7 +135,21 @@ def get_system_data_quality(camera_summaries: list) -> dict:
     }
 
 
-def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] = None) -> dict:
+def _build_session_where(store_id: Optional[str], filter_staff: bool):
+    """Return (where_clause, params) for selecting sessions."""
+    clauses = []
+    params = []
+    if store_id:
+        clauses.append("store_id = ?")
+        params.append(store_id)
+    if filter_staff:
+        clauses.append("actor != 'staff'")
+    where = " WHERE " + " AND ".join(clauses) if clauses else ""
+    return where, tuple(params)
+
+
+def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] = None,
+                              filter_staff: bool = False) -> dict:
     pipeline = get_pipeline_status(conn, store_id)
     camera_summaries = get_camera_summaries(conn, store_id)
     sysq = get_system_data_quality(camera_summaries)
@@ -151,35 +165,59 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
         ),
     }
 
+    # Actor breakdown (always include, for transparency)
+    if store_id:
+        actor_rows = conn.execute("""
+            SELECT actor, COUNT(*) AS n FROM sessions WHERE store_id = ? GROUP BY actor
+        """, (store_id,)).fetchall()
+    else:
+        actor_rows = conn.execute("""
+            SELECT actor, COUNT(*) AS n FROM sessions GROUP BY actor
+        """).fetchall()
+    actor_breakdown = {r["actor"]: r["n"] for r in actor_rows}
+
     if sysq["footfall_measurement_available"]:
-        if store_id:
-            srow = conn.execute("""
+        # Raw footfall (no staff filter)
+        raw_where, raw_params = _build_session_where(store_id, filter_staff=False)
+        raw_row = conn.execute(f"""
+            SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell,
+                   MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry
+            FROM sessions{raw_where}
+        """, raw_params).fetchone()
+        raw_footfall = raw_row["n_sessions"] if raw_row else 0
+
+        # Filtered footfall (if requested)
+        if filter_staff:
+            filt_where, filt_params = _build_session_where(store_id, filter_staff=True)
+            filt_row = conn.execute(f"""
                 SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell,
                        MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry
-                FROM sessions WHERE store_id = ?
-            """, (store_id,)).fetchone()
+                FROM sessions{filt_where}
+            """, filt_params).fetchone()
+            chosen_row = filt_row
         else:
-            srow = conn.execute("""
-                SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell,
-                       MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry
-                FROM sessions
-            """).fetchone()
-        footfall = srow["n_sessions"] if srow else 0
-        avg_dwell = round(srow["avg_dwell"] or 0.0, 2) if srow else 0.0
-        first_entry = srow["first_entry"] if srow else None
-        last_entry = srow["last_entry"] if srow else None
+            chosen_row = raw_row
+
+        footfall = chosen_row["n_sessions"] if chosen_row else 0
+        avg_dwell = round(chosen_row["avg_dwell"] or 0.0, 2) if chosen_row else 0.0
+        first_entry = chosen_row["first_entry"] if chosen_row else None
+        last_entry = chosen_row["last_entry"] if chosen_row else None
+
         footfall_metrics = {
             "value": footfall,
+            "raw_value_unfiltered": raw_footfall,
+            "filter_staff_applied": filter_staff,
+            "staff_excluded_count": (raw_footfall - footfall) if filter_staff else 0,
             "avg_dwell_seconds": avg_dwell,
             "first_entry_time": first_entry,
             "last_entry_time": last_entry,
             "source_cameras": sysq["cameras_calibrated_for_entry_counting"],
+            "actor_breakdown": actor_breakdown,
         }
 
-        if store_id:
-            hour_rows = conn.execute("SELECT entered_at FROM sessions WHERE store_id = ?", (store_id,)).fetchall()
-        else:
-            hour_rows = conn.execute("SELECT entered_at FROM sessions").fetchall()
+        # Hourly breakdown (respects filter)
+        where, params = _build_session_where(store_id, filter_staff)
+        hour_rows = conn.execute(f"SELECT entered_at FROM sessions{where}", params).fetchall()
         if hour_rows:
             hour_counts = {}
             for r in hour_rows:
@@ -199,6 +237,7 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
             "reason": "no_active_entry_line_for_any_camera",
             "avg_dwell_seconds": None,
             "peak_hour": None,
+            "actor_breakdown": actor_breakdown,
         }
 
     if sysq["footfall_measurement_available"]:
@@ -209,11 +248,11 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
         total_invoices = sales_row["n_invoices"] if sales_row else 0
 
         session_hours = {}
+        where, params = _build_session_where(store_id, filter_staff)
+        sess_rows = conn.execute(f"SELECT entered_at FROM sessions{where}", params).fetchall()
         if store_id:
-            sess_rows = conn.execute("SELECT entered_at FROM sessions WHERE store_id = ?", (store_id,)).fetchall()
             sale_rows = conn.execute("SELECT sale_time FROM sales WHERE store_id = ?", (store_id,)).fetchall()
         else:
-            sess_rows = conn.execute("SELECT entered_at FROM sessions").fetchall()
             sale_rows = conn.execute("SELECT sale_time FROM sales").fetchall()
         for r in sess_rows:
             hk = _iso_to_hour_key(r["entered_at"])
@@ -243,13 +282,14 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
         if total_sessions_aligned > 0:
             overall_rate = round(total_invoices_aligned / total_sessions_aligned, 4)
             if overall_rate > 1.0:
-                overall_note = "Conversion >1.0 means invoices in observed hours exceed footfall. Likely cause: footage covers a short slice while sales span the full day."
+                overall_note = "Conversion >1.0 means invoices in observed hours exceed footfall. Footage covers a short slice; sales span full day."
         else:
             overall_note = "No overlapping hours between sessions and sales - cannot compute."
 
         conversion = {
             "overall_rate": overall_rate,
             "overall_note": overall_note,
+            "filter_staff_applied": filter_staff,
             "total_unique_invoices_all_day": total_invoices,
             "hourly_breakdown": hourly_conversion,
             "method": "bucket_level_hourly",
@@ -262,11 +302,13 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
 
     return {
         "store_id": store_id or "all_stores",
+        "filter_staff_applied": filter_staff,
         "pipeline_status": pipeline,
         "data_quality": sysq,
         "detection_metrics": detection_totals,
         "footfall": footfall_metrics,
         "conversion": conversion,
+        "actor_breakdown": actor_breakdown,
         "per_camera_summaries": camera_summaries,
         "computed_at": datetime.now(timezone.utc).isoformat(),
     }
@@ -300,7 +342,8 @@ def compute_zone_metrics(conn: sqlite3.Connection, store_id: Optional[str] = Non
 def compute_funnel(conn: sqlite3.Connection,
                    engagement_dwell_seconds: float,
                    high_intent_min_zones: int,
-                   store_id: Optional[str] = None) -> dict:
+                   store_id: Optional[str] = None,
+                   filter_staff: bool = False) -> dict:
     pipeline = get_pipeline_status(conn, store_id)
     camera_summaries = get_camera_summaries(conn, store_id)
     sysq = get_system_data_quality(camera_summaries)
@@ -314,11 +357,12 @@ def compute_funnel(conn: sqlite3.Connection,
             "scope": store_id or "all_stores",
         }
 
+    where, params = _build_session_where(store_id, filter_staff)
+    rows = conn.execute(f"SELECT dwell_seconds, zone_count, cash_counter_seconds FROM sessions{where}", params).fetchall()
+
     if store_id:
-        rows = conn.execute("SELECT dwell_seconds, zone_count, cash_counter_seconds FROM sessions WHERE store_id = ?", (store_id,)).fetchall()
         invoice_count = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n FROM sales WHERE store_id = ?", (store_id,)).fetchone()
     else:
-        rows = conn.execute("SELECT dwell_seconds, zone_count, cash_counter_seconds FROM sessions").fetchall()
         invoice_count = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n FROM sales").fetchone()
 
     n_entered = len(rows)
@@ -335,6 +379,7 @@ def compute_funnel(conn: sqlite3.Connection,
 
     return {
         "scope": store_id or "all_stores",
+        "filter_staff_applied": filter_staff,
         "funnel": funnel,
         "drop_off_pct": [
             None,

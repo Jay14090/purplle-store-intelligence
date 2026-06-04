@@ -1,21 +1,9 @@
 ﻿"""
-Purplle Store Intelligence API. Multi-store.
+Purplle Store Intelligence API. Multi-store + actor classification.
 
-All metric endpoints accept an optional ?store_id=<store_id> query param.
-If omitted, metrics aggregate across all stores.
-
-Endpoints:
-  /, /dashboard           - dashboard HTML
-  /health                 - liveness
-  /config                 - config summary + version stamps
-  /config/stores          - registered stores
-  /config/capabilities    - per-camera capability declarations
-  /config/thresholds, /config/models, /config/cameras/{id}
-  /metrics, /Metrics      - headline metrics  (?store_id=...)
-  /metrics/zones          - per-zone visits   (?store_id=...)
-  /funnel                 - visitor funnel    (?store_id=...)
-  /anomalies              - flagged anomalies (?store_id=...)
-  /internal/db, /internal/pipeline_status, /internal/rebuild_derived
+All metric endpoints accept:
+  ?store_id=<id>          - scope to one store, default = aggregate across all
+  ?filter_staff=true      - exclude tracks classified as staff from counts
 """
 from datetime import datetime, timezone
 from pathlib import Path
@@ -38,12 +26,13 @@ from shared.metrics import (
 from shared.sessionizer import build_sessions, get_sessions_summary
 from shared.sales_loader import load_sales_csv, get_sales_summary
 from shared.anomalies import rebuild_anomalies, get_anomalies
+from shared.actors import get_actor_breakdown, get_sessions_with_actor_detail
 
 
 app = FastAPI(
     title="Purplle Store Intelligence API",
-    description="Multi-store CCTV analytics",
-    version="0.7.0",
+    description="Multi-store CCTV analytics with actor classification",
+    version="0.8.0",
 )
 
 
@@ -55,6 +44,7 @@ class AppState:
     config_error: Optional[str] = None
     started_at: datetime = datetime.now(timezone.utc)
     last_rebuild_at: Optional[str] = None
+    last_actor_summary: Optional[dict] = None
 
 
 state = AppState()
@@ -92,14 +82,16 @@ def _db():
 
 
 def _rebuild_all(conn):
-    """Rebuild derived tables for ALL stores. Each store gets its own session/sales/anomaly slice."""
     if state.config is None:
         raise RuntimeError("Config not loaded; cannot rebuild derived data.")
 
-    # Sessions: rebuild globally (groups by store_id internally)
-    build_sessions(conn, session_close_seconds=state.config.thresholds.sessions.session_close_seconds)
+    result = build_sessions(conn, session_close_seconds=state.config.thresholds.sessions.session_close_seconds)
+    state.last_actor_summary = result.get("actor_classification")
+    if state.last_actor_summary:
+        print("[rebuild] Actor classification: " + str(state.last_actor_summary.get("customer", 0)) +
+              " customer / " + str(state.last_actor_summary.get("staff", 0)) +
+              " staff / " + str(state.last_actor_summary.get("unknown", 0)) + " unknown")
 
-    # Sales: load each store's CSV separately. Some stores may have no CSV - that is fine.
     for store_id, bundle in state.config.stores.items():
         s = bundle.profile.sales
         result = load_sales_csv(conn, s.csv_path, s.columns, s.date_format, s.time_format, store_id=store_id)
@@ -108,7 +100,6 @@ def _rebuild_all(conn):
         else:
             print("[rebuild] " + store_id + ": loaded " + str(result.get("loaded", 0)) + " sales rows")
 
-    # Anomalies: rebuild globally with all the data
     rebuild_anomalies(
         conn,
         footfall_z=state.config.thresholds.anomalies.footfall_zscore_threshold,
@@ -119,7 +110,6 @@ def _rebuild_all(conn):
 
 
 def _validate_store_id(store_id: Optional[str]):
-    """Raise 404 if store_id is given but not registered."""
     if store_id is None:
         return
     if state.config is None:
@@ -127,10 +117,6 @@ def _validate_store_id(store_id: Optional[str]):
     if store_id not in state.config.stores:
         raise HTTPException(status_code=404, detail="store '" + store_id + "' not found")
 
-
-# -----------------------------------------------------------------------------
-# Dashboard at /
-# -----------------------------------------------------------------------------
 
 @app.get("/")
 def root():
@@ -142,10 +128,10 @@ def root():
         "docs": "/docs",
         "endpoints": [
             "/health", "/config", "/config/stores", "/config/capabilities",
-            "/metrics", "/metrics/zones", "/funnel", "/anomalies",
+            "/metrics", "/metrics/zones", "/funnel", "/anomalies", "/actors", "/actors/sessions",
             "/internal/db", "/internal/pipeline_status", "/internal/rebuild_derived",
         ],
-        "note": "all metric endpoints support ?store_id=store-1 etc.",
+        "query_params": "?store_id=<id>&filter_staff=true",
     })
 
 
@@ -154,18 +140,16 @@ def health():
     return {
         "status": "ok",
         "service": "purplle-store-intelligence-api",
+        "version": "0.8.0",
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "uptime_seconds": (datetime.now(timezone.utc) - state.started_at).total_seconds(),
         "config_status": "loaded" if state.config else "failed",
         "config_error": state.config_error,
         "last_derived_rebuild_at": state.last_rebuild_at,
         "stores_available": list(state.config.stores.keys()) if state.config else [],
+        "last_actor_classification": state.last_actor_summary,
     }
 
-
-# -----------------------------------------------------------------------------
-# Config endpoints
-# -----------------------------------------------------------------------------
 
 @app.get("/config")
 def get_config_summary():
@@ -256,30 +240,27 @@ def get_camera(camera_id: str, store_id: Optional[str] = Query(default=None)):
         if camera_id not in bundle.cameras:
             raise HTTPException(status_code=404, detail="camera '" + camera_id + "' not found in store '" + store_id + "'")
         return bundle.cameras[camera_id].model_dump()
-    # No store_id: search across all stores
     for sid, bundle in state.config.stores.items():
         if camera_id in bundle.cameras:
             return bundle.cameras[camera_id].model_dump()
     raise HTTPException(status_code=404, detail="camera '" + camera_id + "' not found in any store")
 
 
-# -----------------------------------------------------------------------------
-# Headline metrics
-# -----------------------------------------------------------------------------
-
 @app.get("/metrics")
-def get_metrics(store_id: Optional[str] = Query(default=None)):
+def get_metrics(store_id: Optional[str] = Query(default=None),
+                filter_staff: bool = Query(default=False)):
     _validate_store_id(store_id)
     conn = _db()
     try:
-        return compute_top_level_metrics(conn, store_id=store_id)
+        return compute_top_level_metrics(conn, store_id=store_id, filter_staff=filter_staff)
     finally:
         conn.close()
 
 
 @app.get("/Metrics")
-def get_metrics_capital(store_id: Optional[str] = Query(default=None)):
-    return get_metrics(store_id=store_id)
+def get_metrics_capital(store_id: Optional[str] = Query(default=None),
+                        filter_staff: bool = Query(default=False)):
+    return get_metrics(store_id=store_id, filter_staff=filter_staff)
 
 
 @app.get("/metrics/zones")
@@ -293,7 +274,8 @@ def get_zones(store_id: Optional[str] = Query(default=None)):
 
 
 @app.get("/funnel")
-def get_funnel(store_id: Optional[str] = Query(default=None)):
+def get_funnel(store_id: Optional[str] = Query(default=None),
+               filter_staff: bool = Query(default=False)):
     _validate_store_id(store_id)
     if state.config is None:
         raise HTTPException(status_code=503, detail="config not loaded")
@@ -304,6 +286,7 @@ def get_funnel(store_id: Optional[str] = Query(default=None)):
             engagement_dwell_seconds=state.config.thresholds.sessions.engagement_dwell_seconds,
             high_intent_min_zones=state.config.thresholds.sessions.high_intent_min_zones,
             store_id=store_id,
+            filter_staff=filter_staff,
         )
     finally:
         conn.close()
@@ -326,9 +309,29 @@ def list_anomalies(limit: int = 50, store_id: Optional[str] = Query(default=None
         conn.close()
 
 
-# -----------------------------------------------------------------------------
-# Internal / observability
-# -----------------------------------------------------------------------------
+@app.get("/actors")
+def actors_summary(store_id: Optional[str] = Query(default=None)):
+    _validate_store_id(store_id)
+    conn = _db()
+    try:
+        return get_actor_breakdown(conn, store_id=store_id)
+    finally:
+        conn.close()
+
+
+@app.get("/actors/sessions")
+def actor_sessions(store_id: Optional[str] = Query(default=None),
+                   limit: int = Query(default=100, le=500)):
+    _validate_store_id(store_id)
+    conn = _db()
+    try:
+        return {
+            "scope": store_id or "all_stores",
+            "sessions": get_sessions_with_actor_detail(conn, store_id=store_id, limit=limit),
+        }
+    finally:
+        conn.close()
+
 
 @app.get("/internal/db")
 def get_db_health():
@@ -359,10 +362,12 @@ def rebuild_derived_endpoint():
             "sessions_summary": get_sessions_summary(conn),
             "sales_summary": get_sales_summary(conn),
             "anomalies_count": len(get_anomalies(conn, limit=1000)),
+            "actor_classification": state.last_actor_summary,
             "per_store": {
                 sid: {
                     "sessions": get_sessions_summary(conn, store_id=sid),
                     "sales": get_sales_summary(conn, store_id=sid),
+                    "actors": get_actor_breakdown(conn, store_id=sid),
                 }
                 for sid in state.config.stores.keys()
             },

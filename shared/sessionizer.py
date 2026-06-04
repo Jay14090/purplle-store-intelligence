@@ -1,13 +1,16 @@
 ﻿"""
 Sessionizer - derives customer sessions from the raw events log.
 Multi-store: groups by (store_id, camera_id, track_id).
+After building sessions, calls the actor classifier to fill in actor + confidence.
 """
 import json
 import sqlite3
 from collections import defaultdict
-from typing import Optional, List
+from typing import Optional
 
 from ulid import ULID
+
+from shared.actors import classify_all_sessions
 
 
 def truncate_sessions(conn: sqlite3.Connection, store_id: Optional[str] = None) -> None:
@@ -24,7 +27,8 @@ def _parse_iso(ts: str) -> float:
 
 def build_sessions(conn: sqlite3.Connection,
                    session_close_seconds: float = 30.0,
-                   store_id: Optional[str] = None) -> dict:
+                   store_id: Optional[str] = None,
+                   actor_thresholds: Optional[dict] = None) -> dict:
     truncate_sessions(conn, store_id)
 
     if store_id:
@@ -148,40 +152,42 @@ def build_sessions(conn: sqlite3.Connection,
             )
         """, sessions_to_insert)
 
+    actor_summary = classify_all_sessions(conn, thresholds_cfg=actor_thresholds)
+
     return {
         "sessions_created": n_sessions_created,
         "tracks_with_entry_event": n_tracks_with_entry,
         "tracks_without_entry_event": n_tracks_no_entry,
         "scope": store_id or "all_stores",
+        "actor_classification": actor_summary,
     }
 
 
-def get_sessions_summary(conn: sqlite3.Connection, store_id: Optional[str] = None) -> dict:
-    if store_id:
-        row = conn.execute("""
-            SELECT COUNT(*) AS total_sessions,
-                   COUNT(DISTINCT entry_camera_id) AS cameras_with_sessions,
-                   AVG(dwell_seconds) AS avg_dwell_seconds,
-                   MIN(dwell_seconds) AS min_dwell_seconds,
-                   MAX(dwell_seconds) AS max_dwell_seconds,
-                   SUM(CASE WHEN zone_count > 0 THEN 1 ELSE 0 END) AS sessions_with_zone_activity,
-                   SUM(CASE WHEN cash_counter_seconds > 0 THEN 1 ELSE 0 END) AS sessions_at_counter
-            FROM sessions
-            WHERE store_id = ?
-        """, (store_id,)).fetchone()
-    else:
-        row = conn.execute("""
-            SELECT COUNT(*) AS total_sessions,
-                   COUNT(DISTINCT entry_camera_id) AS cameras_with_sessions,
-                   AVG(dwell_seconds) AS avg_dwell_seconds,
-                   MIN(dwell_seconds) AS min_dwell_seconds,
-                   MAX(dwell_seconds) AS max_dwell_seconds,
-                   SUM(CASE WHEN zone_count > 0 THEN 1 ELSE 0 END) AS sessions_with_zone_activity,
-                   SUM(CASE WHEN cash_counter_seconds > 0 THEN 1 ELSE 0 END) AS sessions_at_counter
-            FROM sessions
-        """).fetchone()
+def get_sessions_summary(conn: sqlite3.Connection, store_id: Optional[str] = None,
+                         filter_staff: bool = False) -> dict:
+    """Summary with optional staff filtering."""
+    base_where = "store_id = ?" if store_id else "1=1"
+    params = (store_id,) if store_id else ()
+
+    actor_filter = " AND actor != 'staff'" if filter_staff else ""
+
+    row = conn.execute(f"""
+        SELECT COUNT(*) AS total_sessions,
+               COUNT(DISTINCT entry_camera_id) AS cameras_with_sessions,
+               AVG(dwell_seconds) AS avg_dwell_seconds,
+               MIN(dwell_seconds) AS min_dwell_seconds,
+               MAX(dwell_seconds) AS max_dwell_seconds,
+               SUM(CASE WHEN zone_count > 0 THEN 1 ELSE 0 END) AS sessions_with_zone_activity,
+               SUM(CASE WHEN cash_counter_seconds > 0 THEN 1 ELSE 0 END) AS sessions_at_counter,
+               SUM(CASE WHEN actor = 'staff' THEN 1 ELSE 0 END) AS staff_count,
+               SUM(CASE WHEN actor = 'customer' THEN 1 ELSE 0 END) AS customer_count,
+               SUM(CASE WHEN actor = 'unknown' THEN 1 ELSE 0 END) AS unknown_actor_count
+        FROM sessions
+        WHERE {base_where}{actor_filter}
+    """, params).fetchone()
+
     if row is None or row["total_sessions"] == 0:
-        return {"total_sessions": 0, "scope": store_id or "all_stores"}
+        return {"total_sessions": 0, "scope": store_id or "all_stores", "filter_staff": filter_staff}
     return {
         "total_sessions": row["total_sessions"],
         "cameras_with_sessions": row["cameras_with_sessions"],
@@ -190,5 +196,9 @@ def get_sessions_summary(conn: sqlite3.Connection, store_id: Optional[str] = Non
         "max_dwell_seconds": round(row["max_dwell_seconds"] or 0.0, 2),
         "sessions_with_zone_activity": row["sessions_with_zone_activity"] or 0,
         "sessions_at_counter": row["sessions_at_counter"] or 0,
+        "staff_sessions": row["staff_count"] or 0,
+        "customer_sessions": row["customer_count"] or 0,
+        "unknown_actor_sessions": row["unknown_actor_count"] or 0,
         "scope": store_id or "all_stores",
+        "filter_staff": filter_staff,
     }
