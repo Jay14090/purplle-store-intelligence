@@ -1,6 +1,5 @@
 ﻿"""
-Business-metrics computation. Multi-store.
-All queries accept optional store_id and filter_staff parameters.
+Business-metrics computation. Multi-store + actor-aware + data-quality-aware.
 """
 import json
 import sqlite3
@@ -13,7 +12,22 @@ def _iso_to_hour_key(ts: str) -> str:
     return dt.strftime("%Y-%m-%dT%H:00")
 
 
-def get_pipeline_status(conn: sqlite3.Connection, store_id: Optional[str] = None) -> dict:
+def _infer_zone_type_from_id(zone_id):
+    if not zone_id:
+        return "unknown"
+    z = zone_id.lower()
+    if "cashier" in z or "staff" in z:
+        return "staff"
+    if "customer-side" in z or "counter-surface" in z or "checkout" in z:
+        return "checkout"
+    if "storage" in z or "ignore" in z or "back-" in z:
+        return "ignore"
+    if "corridor" in z or "outside" in z or "doorway" in z or "threshold" in z or "transit" in z or "entrance" in z:
+        return "transit"
+    return "interior"
+
+
+def get_pipeline_status(conn, store_id=None):
     if store_id:
         rows = conn.execute("""
             SELECT camera_id, MAX(event_time) AS last_event_time,
@@ -34,7 +48,7 @@ def get_pipeline_status(conn: sqlite3.Connection, store_id: Optional[str] = None
     if not rows:
         return {
             "status": "no_data",
-            "reason": "no events in database; has the pipeline been run?",
+            "reason": "no events in database",
             "last_event_time": None,
             "data_freshness_seconds": None,
             "per_camera": {},
@@ -71,7 +85,7 @@ def get_pipeline_status(conn: sqlite3.Connection, store_id: Optional[str] = None
     }
 
 
-def get_camera_summaries(conn: sqlite3.Connection, store_id: Optional[str] = None) -> list:
+def get_camera_summaries(conn, store_id=None):
     if store_id:
         rows = conn.execute("""
             SELECT camera_id, store_id, data, processed_at, config_version
@@ -104,7 +118,7 @@ def get_camera_summaries(conn: sqlite3.Connection, store_id: Optional[str] = Non
     return out
 
 
-def get_system_data_quality(camera_summaries: list) -> dict:
+def get_system_data_quality(camera_summaries):
     any_entry = False
     any_zones = False
     any_txn = False
@@ -135,8 +149,7 @@ def get_system_data_quality(camera_summaries: list) -> dict:
     }
 
 
-def _build_session_where(store_id: Optional[str], filter_staff: bool):
-    """Return (where_clause, params) for selecting sessions."""
+def _build_session_where(store_id, filter_staff):
     clauses = []
     params = []
     if store_id:
@@ -148,8 +161,40 @@ def _build_session_where(store_id: Optional[str], filter_staff: bool):
     return where, tuple(params)
 
 
-def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] = None,
-                              filter_staff: bool = False) -> dict:
+def _compute_conversion_confidence(session_hours, invoice_hours):
+    session_hour_set = set(h for h, n in session_hours.items() if n > 0)
+    invoice_hour_set = set(h for h, n in invoice_hours.items() if n > 0)
+    overlap = session_hour_set & invoice_hour_set
+
+    if not session_hour_set:
+        return {"confidence": "none", "caveat": "No session data available."}
+    if not overlap:
+        return {"confidence": "none", "caveat": "No hours have both sessions and invoices."}
+
+    coverage_ratio = len(overlap) / max(len(invoice_hour_set), 1)
+    if coverage_ratio < 0.3:
+        return {
+            "confidence": "low",
+            "caveat": (
+                "Session footage covers only " + str(len(overlap)) + " of " +
+                str(len(invoice_hour_set)) + " hours with invoices. " +
+                "Conversion is a partial-window proxy, not a true hourly rate. " +
+                "Treat as directional only; see hourly_breakdown for exact coverage."
+            ),
+            "hours_with_sessions": sorted(session_hour_set),
+            "hours_with_invoices": sorted(invoice_hour_set),
+            "overlapping_hours": sorted(overlap),
+        }
+    if coverage_ratio < 0.7:
+        return {
+            "confidence": "medium",
+            "caveat": "Partial overlap between session footage and invoice hours.",
+            "overlapping_hours": sorted(overlap),
+        }
+    return {"confidence": "high", "caveat": None}
+
+
+def compute_top_level_metrics(conn, store_id=None, filter_staff=False):
     pipeline = get_pipeline_status(conn, store_id)
     camera_summaries = get_camera_summaries(conn, store_id)
     sysq = get_system_data_quality(camera_summaries)
@@ -165,49 +210,56 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
         ),
     }
 
-    # Actor breakdown (always include, for transparency)
     if store_id:
-        actor_rows = conn.execute("""
-            SELECT actor, COUNT(*) AS n FROM sessions WHERE store_id = ? GROUP BY actor
-        """, (store_id,)).fetchall()
+        actor_rows = conn.execute("SELECT actor, COUNT(*) AS n FROM sessions WHERE store_id = ? GROUP BY actor", (store_id,)).fetchall()
     else:
-        actor_rows = conn.execute("""
-            SELECT actor, COUNT(*) AS n FROM sessions GROUP BY actor
-        """).fetchall()
+        actor_rows = conn.execute("SELECT actor, COUNT(*) AS n FROM sessions GROUP BY actor").fetchall()
     actor_breakdown = {r["actor"]: r["n"] for r in actor_rows}
 
     if sysq["footfall_measurement_available"]:
-        # Raw footfall (no staff filter)
-        raw_where, raw_params = _build_session_where(store_id, filter_staff=False)
-        raw_row = conn.execute(f"""
-            SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell,
-                   MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry
-            FROM sessions{raw_where}
-        """, raw_params).fetchone()
+        raw_where, raw_params = _build_session_where(store_id, False)
+        raw_row = conn.execute(
+            "SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell, "
+            "MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry "
+            "FROM sessions" + raw_where, raw_params
+        ).fetchone()
         raw_footfall = raw_row["n_sessions"] if raw_row else 0
 
-        # Filtered footfall (if requested)
-        if filter_staff:
-            filt_where, filt_params = _build_session_where(store_id, filter_staff=True)
-            filt_row = conn.execute(f"""
-                SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell,
-                       MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry
-                FROM sessions{filt_where}
-            """, filt_params).fetchone()
-            chosen_row = filt_row
-        else:
-            chosen_row = raw_row
+        filt_where, filt_params = _build_session_where(store_id, True)
+        filt_row = conn.execute(
+            "SELECT COUNT(*) AS n_sessions FROM sessions" + filt_where, filt_params
+        ).fetchone()
+        customer_only_footfall = filt_row["n_sessions"] if filt_row else 0
 
-        footfall = chosen_row["n_sessions"] if chosen_row else 0
+        chosen_row = raw_row
+        chosen_footfall = raw_footfall
+        if filter_staff:
+            chosen_row = conn.execute(
+                "SELECT COUNT(*) AS n_sessions, AVG(dwell_seconds) AS avg_dwell, "
+                "MIN(entered_at) AS first_entry, MAX(entered_at) AS last_entry "
+                "FROM sessions" + filt_where, filt_params
+            ).fetchone()
+            chosen_footfall = chosen_row["n_sessions"] if chosen_row else 0
+
         avg_dwell = round(chosen_row["avg_dwell"] or 0.0, 2) if chosen_row else 0.0
         first_entry = chosen_row["first_entry"] if chosen_row else None
         last_entry = chosen_row["last_entry"] if chosen_row else None
 
+        likely_staff_in_raw = raw_footfall - customer_only_footfall
+        value_caveat = None
+        if not filter_staff and likely_staff_in_raw > 0:
+            value_caveat = (
+                "Raw footfall may include staff tracks. See actor_breakdown; "
+                "use ?filter_staff=true for customer-only count."
+            )
+
         footfall_metrics = {
-            "value": footfall,
+            "value": chosen_footfall,
             "raw_value_unfiltered": raw_footfall,
+            "customer_only_value": customer_only_footfall,
             "filter_staff_applied": filter_staff,
-            "staff_excluded_count": (raw_footfall - footfall) if filter_staff else 0,
+            "staff_excluded_count": likely_staff_in_raw if filter_staff else 0,
+            "value_caveat": value_caveat,
             "avg_dwell_seconds": avg_dwell,
             "first_entry_time": first_entry,
             "last_entry_time": last_entry,
@@ -215,9 +267,8 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
             "actor_breakdown": actor_breakdown,
         }
 
-        # Hourly breakdown (respects filter)
         where, params = _build_session_where(store_id, filter_staff)
-        hour_rows = conn.execute(f"SELECT entered_at FROM sessions{where}", params).fetchall()
+        hour_rows = conn.execute("SELECT entered_at FROM sessions" + where, params).fetchall()
         if hour_rows:
             hour_counts = {}
             for r in hour_rows:
@@ -249,7 +300,7 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
 
         session_hours = {}
         where, params = _build_session_where(store_id, filter_staff)
-        sess_rows = conn.execute(f"SELECT entered_at FROM sessions{where}", params).fetchall()
+        sess_rows = conn.execute("SELECT entered_at FROM sessions" + where, params).fetchall()
         if store_id:
             sale_rows = conn.execute("SELECT sale_time FROM sales WHERE store_id = ?", (store_id,)).fetchall()
         else:
@@ -278,21 +329,23 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
                 total_invoices_aligned += i
 
         overall_rate = None
-        overall_note = None
         if total_sessions_aligned > 0:
             overall_rate = round(total_invoices_aligned / total_sessions_aligned, 4)
-            if overall_rate > 1.0:
-                overall_note = "Conversion >1.0 means invoices in observed hours exceed footfall. Footage covers a short slice; sales span full day."
-        else:
-            overall_note = "No overlapping hours between sessions and sales - cannot compute."
+
+        quality = _compute_conversion_confidence(session_hours, invoice_hours)
 
         conversion = {
             "overall_rate": overall_rate,
-            "overall_note": overall_note,
+            "overall_rate_confidence": quality["confidence"],
+            "overall_rate_caveat": quality.get("caveat"),
             "filter_staff_applied": filter_staff,
             "total_unique_invoices_all_day": total_invoices,
             "hourly_breakdown": hourly_conversion,
             "method": "bucket_level_hourly",
+            "method_caveat": (
+                "Conversion is hourly_invoices / hourly_sessions. Not per-session attribution. "
+                "If footage covers only a slice of an hour, the rate is a directional proxy."
+            ),
         }
     else:
         conversion = {
@@ -314,36 +367,71 @@ def compute_top_level_metrics(conn: sqlite3.Connection, store_id: Optional[str] 
     }
 
 
-def compute_zone_metrics(conn: sqlite3.Connection, store_id: Optional[str] = None) -> dict:
+def compute_zone_metrics(conn, store_id=None):
     if store_id:
         rows = conn.execute("""
             SELECT camera_id, zone_id, COUNT(*) AS visits
             FROM events
-            WHERE type = 'com.purplle.store.zone.entered.v1' AND zone_id IS NOT NULL AND store_id = ?
+            WHERE type = 'com.purplle.store.zone.entered.v1'
+              AND zone_id IS NOT NULL AND store_id = ?
             GROUP BY camera_id, zone_id
             ORDER BY visits DESC
         """, (store_id,)).fetchall()
+        scope_label = store_id
     else:
         rows = conn.execute("""
             SELECT store_id, camera_id, zone_id, COUNT(*) AS visits
             FROM events
-            WHERE type = 'com.purplle.store.zone.entered.v1' AND zone_id IS NOT NULL
+            WHERE type = 'com.purplle.store.zone.entered.v1'
+              AND zone_id IS NOT NULL
             GROUP BY store_id, camera_id, zone_id
             ORDER BY visits DESC
         """).fetchall()
+        scope_label = "all_stores"
+
+    categorized = {
+        "interior_product_zones": [],
+        "transit_zones": [],
+        "staff_zones": [],
+        "checkout_zones": [],
+        "ignore_zones": [],
+        "uncategorized_zones": [],
+    }
+
+    flat = []
+    for r in rows:
+        d = dict(r)
+        ztype = _infer_zone_type_from_id(d["zone_id"])
+        d["zone_type"] = ztype
+        flat.append(d)
+        if ztype == "interior":
+            categorized["interior_product_zones"].append(d)
+        elif ztype == "transit":
+            categorized["transit_zones"].append(d)
+        elif ztype == "staff":
+            categorized["staff_zones"].append(d)
+        elif ztype == "checkout":
+            categorized["checkout_zones"].append(d)
+        elif ztype == "ignore":
+            categorized["ignore_zones"].append(d)
+        else:
+            categorized["uncategorized_zones"].append(d)
 
     return {
-        "scope": store_id or "all_stores",
-        "zones": [dict(r) for r in rows],
+        "scope": scope_label,
+        "by_category": categorized,
+        "all_zones_flat": flat,
+        "category_note": (
+            "Zones are categorised by zone_id naming (staff/customer/storage/corridor/etc). "
+            "Interior product zones reflect in-store browsing intent. "
+            "Transit zones include corridor passerby traffic and doorway thresholds; "
+            "these counts are NOT comparable to interior dwell."
+        ),
         "computed_at": datetime.now(timezone.utc).isoformat(),
     }
 
 
-def compute_funnel(conn: sqlite3.Connection,
-                   engagement_dwell_seconds: float,
-                   high_intent_min_zones: int,
-                   store_id: Optional[str] = None,
-                   filter_staff: bool = False) -> dict:
+def compute_funnel(conn, engagement_dwell_seconds, high_intent_min_zones, store_id=None, filter_staff=False):
     pipeline = get_pipeline_status(conn, store_id)
     camera_summaries = get_camera_summaries(conn, store_id)
     sysq = get_system_data_quality(camera_summaries)
@@ -358,7 +446,7 @@ def compute_funnel(conn: sqlite3.Connection,
         }
 
     where, params = _build_session_where(store_id, filter_staff)
-    rows = conn.execute(f"SELECT dwell_seconds, zone_count, cash_counter_seconds FROM sessions{where}", params).fetchall()
+    rows = conn.execute("SELECT dwell_seconds, zone_count, cash_counter_seconds FROM sessions" + where, params).fetchall()
 
     if store_id:
         invoice_count = conn.execute("SELECT COUNT(DISTINCT invoice_id) AS n FROM sales WHERE store_id = ?", (store_id,)).fetchone()
@@ -374,7 +462,7 @@ def compute_funnel(conn: sqlite3.Connection,
         {"stage": "entered", "count": n_entered},
         {"stage": "engaged", "count": n_engaged, "definition": "dwell >= " + str(engagement_dwell_seconds) + "s OR visited >= 1 zone"},
         {"stage": "high_intent", "count": n_high_intent, "definition": "visited >= " + str(high_intent_min_zones) + " zones"},
-        {"stage": "converted", "count": n_converted_proxy, "definition": "unique invoices in sales (bucket-level proxy)", "caveat": "not a per-session match; see CHOICES.md"},
+        {"stage": "converted", "count": n_converted_proxy, "definition": "unique invoices in sales", "caveat": "bucket-level, not per-session"},
     ]
 
     return {
