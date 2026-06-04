@@ -1,9 +1,9 @@
 ﻿"""
-Anomaly detection. Multi-store aware.
-Anomalies are derived data, truncated and rebuilt on every startup.
+Anomaly detection. Multi-store aware + actor-aware exclusion.
 
-We use simple interpretable rules (z-score, threshold, time-window match)
-so any flag can be traced back to the underlying events.
+Counter-visit-without-sale now excludes tracks whose session was classified
+as staff, dramatically reducing noise from cashiers being counted as
+"customers at counter."
 """
 import sqlite3
 import statistics
@@ -12,8 +12,6 @@ from typing import Optional
 
 
 def truncate_anomalies(conn: sqlite3.Connection, store_id: Optional[str] = None) -> None:
-    """The anomalies table has no store_id column. We filter by reason prefix
-    when reading; for full rebuilds we just wipe everything."""
     conn.execute("DELETE FROM anomalies;")
 
 
@@ -42,9 +40,9 @@ def _prefix(store_id: Optional[str]) -> str:
 def detect_footfall_spikes(conn, zscore_threshold: float = 2.0,
                            store_id: Optional[str] = None) -> int:
     if store_id:
-        rows = conn.execute("SELECT entered_at FROM sessions WHERE store_id = ?", (store_id,)).fetchall()
+        rows = conn.execute("SELECT entered_at FROM sessions WHERE store_id = ? AND actor != 'staff'", (store_id,)).fetchall()
     else:
-        rows = conn.execute("SELECT entered_at FROM sessions").fetchall()
+        rows = conn.execute("SELECT entered_at FROM sessions WHERE actor != 'staff'").fetchall()
     if not rows:
         return 0
 
@@ -72,7 +70,7 @@ def detect_footfall_spikes(conn, zscore_threshold: float = 2.0,
         if abs(z) >= zscore_threshold:
             severity = "warning" if abs(z) < 3.0 else "critical"
             direction = "spike" if z > 0 else "drop"
-            reason = (pre + "Footfall " + direction + " in hour " + hour +
+            reason = (pre + "Customer footfall " + direction + " in hour " + hour +
                       ": " + str(count) + " entries vs median " + str(round(median, 1)) +
                       " (z=" + str(round(z, 2)) + ")")
             _insert_anomaly(conn, "footfall_" + direction, severity, hour, reason,
@@ -84,11 +82,12 @@ def detect_footfall_spikes(conn, zscore_threshold: float = 2.0,
 def detect_conversion_drops(conn, min_hourly_footfall: int = 5,
                             drop_pct: float = 0.30,
                             store_id: Optional[str] = None) -> int:
+    # Only count customer (non-staff) sessions for conversion baseline.
     if store_id:
-        sess_rows = conn.execute("SELECT entered_at FROM sessions WHERE store_id = ?", (store_id,)).fetchall()
+        sess_rows = conn.execute("SELECT entered_at FROM sessions WHERE store_id = ? AND actor != 'staff'", (store_id,)).fetchall()
         sale_rows = conn.execute("SELECT sale_time FROM sales WHERE store_id = ?", (store_id,)).fetchall()
     else:
-        sess_rows = conn.execute("SELECT entered_at FROM sessions").fetchall()
+        sess_rows = conn.execute("SELECT entered_at FROM sessions WHERE actor != 'staff'").fetchall()
         sale_rows = conn.execute("SELECT sale_time FROM sales").fetchall()
 
     session_h = {}
@@ -128,15 +127,15 @@ def detect_long_dwell_no_movement(conn, threshold_seconds: float = 600,
                                   store_id: Optional[str] = None) -> int:
     if store_id:
         rows = conn.execute("""
-            SELECT session_id, store_id, entry_camera_id, entered_at, dwell_seconds, zone_count
+            SELECT session_id, store_id, entry_camera_id, entered_at, dwell_seconds, zone_count, actor
             FROM sessions
-            WHERE dwell_seconds >= ? AND zone_count = 0 AND store_id = ?
+            WHERE dwell_seconds >= ? AND zone_count = 0 AND store_id = ? AND actor != 'staff'
         """, (threshold_seconds, store_id)).fetchall()
     else:
         rows = conn.execute("""
-            SELECT session_id, store_id, entry_camera_id, entered_at, dwell_seconds, zone_count
+            SELECT session_id, store_id, entry_camera_id, entered_at, dwell_seconds, zone_count, actor
             FROM sessions
-            WHERE dwell_seconds >= ? AND zone_count = 0
+            WHERE dwell_seconds >= ? AND zone_count = 0 AND actor != 'staff'
         """, (threshold_seconds,)).fetchall()
 
     n_flagged = 0
@@ -154,21 +153,39 @@ def detect_long_dwell_no_movement(conn, threshold_seconds: float = 600,
 
 def detect_counter_activity_without_sale(conn, window_minutes: int = 5,
                                          store_id: Optional[str] = None) -> int:
+    """
+    For each zone-entered event on a customer-side zone, check that:
+      1. The associated session was NOT classified as staff (excludes cashiers)
+      2. No invoice exists within +/- window_minutes
+    Without this, cashiers behind the counter get flagged constantly.
+    """
     if store_id:
         rows = conn.execute("""
-            SELECT event_id, event_time, camera_id, zone_id, track_id, store_id
-            FROM events
-            WHERE type = 'com.purplle.store.zone.entered.v1'
-              AND zone_id LIKE '%customer-side%'
-              AND store_id = ?
+            SELECT e.event_id, e.event_time, e.camera_id, e.zone_id, e.track_id, e.store_id,
+                   s.actor
+            FROM events e
+            LEFT JOIN sessions s
+              ON s.store_id = e.store_id
+             AND s.entry_camera_id = e.camera_id
+             AND s.entry_track_id = e.track_id
+            WHERE e.type = 'com.purplle.store.zone.entered.v1'
+              AND e.zone_id LIKE '%customer-side%'
+              AND e.store_id = ?
+              AND (s.actor IS NULL OR s.actor != 'staff')
         """, (store_id,)).fetchall()
         sale_rows = conn.execute("SELECT sale_time FROM sales WHERE sale_time IS NOT NULL AND store_id = ?", (store_id,)).fetchall()
     else:
         rows = conn.execute("""
-            SELECT event_id, event_time, camera_id, zone_id, track_id, store_id
-            FROM events
-            WHERE type = 'com.purplle.store.zone.entered.v1'
-              AND zone_id LIKE '%customer-side%'
+            SELECT e.event_id, e.event_time, e.camera_id, e.zone_id, e.track_id, e.store_id,
+                   s.actor
+            FROM events e
+            LEFT JOIN sessions s
+              ON s.store_id = e.store_id
+             AND s.entry_camera_id = e.camera_id
+             AND s.entry_track_id = e.track_id
+            WHERE e.type = 'com.purplle.store.zone.entered.v1'
+              AND e.zone_id LIKE '%customer-side%'
+              AND (s.actor IS NULL OR s.actor != 'staff')
         """).fetchall()
         sale_rows = conn.execute("SELECT sale_time FROM sales WHERE sale_time IS NOT NULL").fetchall()
 
@@ -196,8 +213,9 @@ def detect_counter_activity_without_sale(conn, window_minutes: int = 5,
         matched = any(abs(s - ev_ts) <= window_sec for s in sales_ts)
         if not matched:
             sid_for_reason = r["store_id"]
+            actor_note = r["actor"] if r["actor"] else "unmatched_session"
             reason = (str(sid_for_reason) + ": Customer at counter on " + r["camera_id"] +
-                      " (track " + str(r["track_id"]) + ") at " + r["event_time"] +
+                      " (track " + str(r["track_id"]) + ", actor=" + str(actor_note) + ") at " + r["event_time"] +
                       " but no sale within +/-" + str(window_minutes) + " min")
             h = _iso_to_hour_key(r["event_time"])
             _insert_anomaly(conn, "counter_visit_no_sale", "info", h, reason)
@@ -211,8 +229,6 @@ def rebuild_anomalies(conn,
                       conversion_drop_pct: float,
                       long_dwell_seconds: float,
                       store_id: Optional[str] = None) -> dict:
-    """Rebuild the anomalies table. If store_id is given, only that store's
-    anomalies are computed; otherwise all stores are computed."""
     if store_id is None:
         truncate_anomalies(conn)
     return {
@@ -225,7 +241,6 @@ def rebuild_anomalies(conn,
 
 
 def get_anomalies(conn, limit: int = 50, store_id: Optional[str] = None) -> list:
-    """Read anomalies from DB. Filters by reason prefix when store_id is given."""
     if store_id:
         rows = conn.execute("""
             SELECT anomaly_id, detected_at, anomaly_type, severity, hour,
